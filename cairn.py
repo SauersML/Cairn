@@ -391,6 +391,36 @@ class Node:
         return v if isinstance(v, list) else ([] if v is None else [v])
 
 
+def load_node_text(text, path, nodes, errors, relroot=REPO):
+    """Parse and validate one source document (from disk or a git blob)."""
+    rel = os.path.relpath(path, relroot)
+    try:
+        meta, body = parse_frontmatter(text, rel)
+    except FrontmatterError as e:
+        errors.append(("error", "frontmatter", str(e)))
+        return
+    kind = meta.get("kind")
+    if kind not in KINDS:
+        errors.append(("error", "kind", f"{rel}: kind must be claim|route, got {kind!r}"))
+        return
+    node = Node(meta, body, path, kind, relroot)
+    nid = meta.get("id")
+    if not isinstance(nid, str) or not ID_RE.match(nid):
+        errors.append(("error", "id", f"{rel}: missing or malformed id (want a kebab-case slug), got {nid!r}"))
+        return
+    if os.path.splitext(os.path.basename(path))[0] != nid:
+        errors.append(("error", "filename", f"{rel}: filename must equal id ({nid}.md)"))
+        return
+    if nid in nodes:
+        errors.append(("error", "duplicate-id", f"{rel}: duplicate id {nid} (also {nodes[nid].relpath})"))
+        return
+    if not meta.get("title"):
+        errors.append(("error", "title", f"{rel}: missing title"))
+    if meta.get("rg") != 2:
+        errors.append(("error", "schema", f"{rel}: missing or unsupported schema version (want 'rg: 2')"))
+    nodes[nid] = node
+
+
 def load_nodes(errors, research_dir=RESEARCH_DIR, relroot=REPO):
     nodes = {}
     if not os.path.isdir(research_dir):
@@ -399,33 +429,8 @@ def load_nodes(errors, research_dir=RESEARCH_DIR, relroot=REPO):
         if not fn.endswith(".md") or fn in NON_NODE_FILES:
             continue
         path = os.path.join(research_dir, fn)
-        rel = os.path.relpath(path, relroot)
-        try:
-            with open(path, encoding="utf-8") as f:
-                meta, body = parse_frontmatter(f.read(), rel)
-        except FrontmatterError as e:
-            errors.append(("error", "frontmatter", str(e)))
-            continue
-        kind = meta.get("kind")
-        if kind not in KINDS:
-            errors.append(("error", "kind", f"{rel}: kind must be claim|route, got {kind!r}"))
-            continue
-        node = Node(meta, body, path, kind, relroot)
-        nid = meta.get("id")
-        if not isinstance(nid, str) or not ID_RE.match(nid):
-            errors.append(("error", "id", f"{rel}: missing or malformed id (want a kebab-case slug), got {nid!r}"))
-            continue
-        if os.path.splitext(fn)[0] != nid:
-            errors.append(("error", "filename", f"{rel}: filename must equal id ({nid}.md)"))
-            continue
-        if nid in nodes:
-            errors.append(("error", "duplicate-id", f"{rel}: duplicate id {nid} (also {nodes[nid].relpath})"))
-            continue
-        if not meta.get("title"):
-            errors.append(("error", "title", f"{rel}: missing title"))
-        if meta.get("rg") != 2:
-            errors.append(("error", "schema", f"{rel}: missing or unsupported schema version (want 'rg: 2')"))
-        nodes[nid] = node
+        with open(path, encoding="utf-8") as f:
+            load_node_text(f.read(), path, nodes, errors, relroot)
     return nodes
 
 
