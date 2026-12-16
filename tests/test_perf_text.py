@@ -310,6 +310,30 @@ class IndexTests(Corpus):
                 self.cairn.similar_nodes(query, graph.nodes, threshold=0.2, min_overlap=1),
                 naive_similar(query, graph.nodes, threshold=0.2, min_overlap=1))
 
+    def test_similar_titles_loses_no_pair(self):
+        """Many short titles over few words, where every filter is tight."""
+        cairn, rnd = self.cairn, self.random
+
+        class Claim:
+            def __init__(self, title):
+                self.title = title
+        for gate in (0.6, 0.5, 0.75, 1.0):
+            claims = {f"c{i:03}": Claim(" ".join(
+                f"w{min(rnd.randrange(12), rnd.randrange(12)):02}"
+                for _ in range(rnd.randint(0, 11)))) for i in range(140)}
+            some = set(rnd.sample(sorted(claims), 9)) | {"absent"}
+            for only in (None, some):
+                expected = []
+                for cid in claims:
+                    for oid in claims:
+                        t, u = tokens(claims[cid].title), tokens(claims[oid].title)
+                        if (cid != oid and (only is None or cid in only)
+                                and not (oid < cid and (only is None or oid in only))
+                                and len(t & u) >= 2 and len(t & u) / len(t | u) >= gate):
+                            expected.append((cid, oid))
+                with mock.patch.object(cairn, "DUP_LEXICAL", gate):
+                    self.assertEqual(list(cairn._similar_titles(claims, only)), expected)
+
     def test_fresh_files_are_answered_but_not_stored(self):
         self.populate()
         self.cairn._TEXT_SETTLED = 0
