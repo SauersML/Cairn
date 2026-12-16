@@ -685,22 +685,21 @@ class Graph:
 
     def _solve(self, forced=frozenset()):
         """Return (established, refuted, invalidated, provenance, stable)."""
-        return self._named(forced, ())
+        est, refuted, inv, fired, stable = self._suppose(forced, known=())
+        proven = [self._rids[i] for i in fired]
+        return est, refuted, inv, {self.route_target[r]: r for r in proven}, stable
 
-    def _suppose(self, forced):
+    def _suppose(self, forced, known=None):
         """_solve() for a counterfactual, continued from the solved state
-        where that is exact. No provenance: it would depend on the order."""
-        est, refuted, inv, _, stable = self._named(forced, self._rounds)
-        return est, refuted, inv, stable
-
-    def _named(self, forced, known):
+        where that is exact. In place of provenance: the routes that fired,
+        or None when continued, for then they did not fire in sweep order."""
         cids, rids, forced = self._cids, self._rids, set(forced)
         given = {self._claim_no[c] for c in forced if c in self.claims}
-        est, refuted, inv, fired, stable, _ = self._solver.solve(given, known)
+        est, refuted, inv, fired, stable, _ = self._solver.solve(
+            given, self._rounds if known is None else known)
         est = {cids[i] for i in est}
         est.update(c for c in forced if c not in self.claims)
-        return (est, {cids[i] for i in refuted}, {rids[i] for i in inv},
-                {self.route_target[rids[i]]: rids[i] for i in fired or ()}, stable)
+        return est, {cids[i] for i in refuted}, {rids[i] for i in inv}, fired, stable
 
     def compile(self):
         claims, routes = self.claims, self.routes
@@ -1737,7 +1736,7 @@ def monotone_frontier_necessity(graph, gid, holes):
         return None, set(), True
     positions = {h: i for i, h in enumerate(holes)}
     universe = (1 << len(holes)) - 1
-    established, _, _, stable = graph._suppose(holes)
+    established, _, _, _, stable = graph._suppose(holes)
     if not stable:
         return None, set(), False
     connected = established.intersection(_goal_tree(graph, gid))
@@ -5221,7 +5220,7 @@ def cmd_impact(args):
                            "node_status": "REFUTED", "would_establish": [],
                            "would_unestablish": [], "would_invalidate": [],
                            "would_reactivate": [], "directly_needed_by": []}, human)
-    est1, _, inv1, stable = graph._suppose([args.id])
+    est1, _, inv1, _, stable = graph._suppose([args.id])
     if not stable:
         raise SystemExit(f"forcing {args.id!r} has no stable invalidation fixpoint")
     newly = sorted(est1 - graph.established - {args.id})
@@ -5341,7 +5340,7 @@ def cmd_status(args):
 
 def stakes_lines(graph, cid, waiting):
     """Consequences of granting an open claim under the real solver."""
-    est2, _, inv2, stable = graph._suppose([cid])
+    est2, _, inv2, _, stable = graph._suppose([cid])
     if not stable:
         return ["if established: counterfactual has no stable invalidation fixpoint"]
     completes = [rid for rid in waiting
