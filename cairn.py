@@ -1038,21 +1038,6 @@ def _unpack_bulk(raw):
     return rows
 
 
-def research_manifest(research_dir=RESEARCH_DIR):
-    """Cheap exact-enough source identity: [name, mtime_ns, size, ino] rows."""
-    try:
-        entries = []
-        with os.scandir(research_dir) as scan:
-            for entry in scan:
-                if (not entry.name.endswith(".md")
-                        or entry.name in NON_NODE_FILES or not entry.is_file()):
-                    continue
-                entries.append(list(_signature(entry.name, entry.stat())))
-        return sorted(entries)
-    except OSError:
-        return None
-
-
 class _Log:
     """An open nodes-*.dat. It stays open as long as the index that names it,
     so its records outlive the file being replaced."""
@@ -1228,10 +1213,9 @@ class _Index:
                 if other._src is self and "sig" not in other.__dict__:
                     other.sig = sigs[other._row]
             return sigs[node._row]
-        self.reads += 1
         # likewise, once a command has asked for this many frontmatters
-        self.load(self.live.values() if name == "meta" and self.reads == 64
-                  else [node], name)
+        self.reads += name == "meta"
+        self.load(self.live.values() if self.reads == 64 else [node], name)
         if name not in node.__dict__:      # a copy, not one of `live`
             self.load([node], name)
         return node.__dict__[name]
@@ -1626,27 +1610,41 @@ def _publish(index, shared, building):
             shutil.rmtree(other, ignore_errors=True)
 
 
-def _watch_artifacts(nodes, lint):
-    """Paths whose appearance would clear a cached "artifact not found". None
-    when a finding cannot be traced to its path: then lint always reruns."""
-    missing = {m for _, rule, m in lint
-               if rule == "artifact" and ": malformed artifact entry: " not in m}
-    paths, explained = set(), set()
-    for node in nodes.values() if missing else ():
+def _watch_artifacts(nodes, lint, repo):
+    """What the artifact findings rest on besides the sources: [paths cited
+    but missing, paths cited and there]. None when a finding cannot be traced
+    to its path: then lint always reruns."""
+    reported = {m for _, rule, m in lint
+                if rule == "artifact" and ": malformed artifact entry: " not in m}
+    missing, there, explained = set(), set(), set()
+    for node in nodes.values():
         for p in node.get_list("artifacts"):
+            if not isinstance(p, str):
+                continue
             message = (f"{node.relpath}: artifact not found: {p} "
                        "(want a working-tree path or a <rev>:<path> pin)")
-            if message in missing:
-                paths.add(p)
+            if message in reported:
+                missing.add(p)
                 explained.add(message)
-    return None if missing - explained else sorted(paths)
+            else:
+                there.add(p)
+    return None if reported - explained else [sorted(missing), sorted(there)]
 
 
-def _artifacts_as_cached(index, repo):
-    watch = index.watch
-    return watch is not None and not (
-        any(os.path.exists(os.path.join(repo, p)) for p in watch)
-        or existing_git_objects(repo, [p for p in watch if ":" in p]))
+def _artifacts_as_cached(index, repo, edited):
+    """Would lint say the same about artifacts now? That one has appeared is
+    always checked, or its error would outlive it; that one has gone, only
+    when sources changed too — `check` is what looks for that."""
+    if index.watch is None:
+        return False
+
+    def found(paths):
+        absent = [p for p in paths if not os.path.exists(os.path.join(repo, p))]
+        return len(paths) - len(absent) + len(
+            existing_git_objects(repo, [p for p in absent if ":" in p]))
+
+    missing, there = index.watch
+    return not found(missing) and (not edited or found(there) == len(there))
 
 
 def _restore(index, nodes, errors, repo):
@@ -1687,7 +1685,7 @@ def _compile_cached(research_dir, repo, use_cache, started):
     for attempt in range(3):
         old, scan = _open_index(CACHE_DIR), _Scan(research_dir)
         same = old is not None and old.matches(scan)
-        if same and use_cache and _artifacts_as_cached(old, repo):
+        if same and use_cache and _artifacts_as_cached(old, repo, False):
             graph = _restore(old, old.nodes(research_dir, repo),
                              old.load_errors() + old.lint, repo)
             return _finish(graph, old, True, started, cache=clock() - started)
@@ -1769,7 +1767,7 @@ def _compile_cached(research_dir, repo, use_cache, started):
     # file's frontmatter is what it was, so is all that follows from it.
     base = old if old and old.derived and old.content == new.content else None
     errors = new.load_errors()
-    if base and use_cache and _artifacts_as_cached(base, repo):
+    if base and use_cache and _artifacts_as_cached(base, repo, not same):
         lint, watch = base.lint, base.watch
     else:
         if lock:
@@ -1778,7 +1776,7 @@ def _compile_cached(research_dir, repo, use_cache, started):
         lint = list(errors)
         lint_nodes(nodes, lint, repo)
         del lint[:len(errors)]
-        watch = _watch_artifacts(nodes, lint)
+        watch = _watch_artifacts(nodes, lint, repo)
     errors += lint
     linted = clock()
     if lock:
@@ -5363,6 +5361,7 @@ def _replace_file(path, data, spare=None):
 def write_atomic(path, text):
     """Write a generated file so that no reader sees half of it, and not at
     all when it already says this. True if it changed."""
+    import errno
     data = text.encode("utf-8") if isinstance(text, str) else text
     path = os.path.realpath(path)        # through a link, as open() would
     try:
@@ -5378,8 +5377,9 @@ def write_atomic(path, text):
         try:
             _replace_file(path, data, spare)
             return True
-        except OSError:                  # another filesystem, no directory
-            pass
+        except OSError as e:             # another filesystem, no directory
+            if e.errno in (errno.ENOSPC, errno.EDQUOT):
+                raise                    # and the old file is still whole
     with open(path, "wb") as f:          # a directory we may not add to
         f.write(data)
     return True
