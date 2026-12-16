@@ -2400,27 +2400,578 @@ def report_errors(errors, fail_on_warning=False, brief=False):
 
 TEXT_STOPWORDS = {"the", "and", "for", "with", "from", "into", "are",
                   "its", "this", "that", "one", "two", "via", "under", "over"}
+_ALNUM = "abcdefghijklmnopqrstuvwxyz0123456789"
+# every word the index ignores: stopwords, and one or two characters but "no"
+_DROPPED = frozenset(TEXT_STOPWORDS | set(_ALNUM)
+                     | {a + b for a in _ALNUM for b in _ALNUM}) - {"no"}
+# ASCII capitals to lower case, letters and digits to themselves, the rest blank
+_WORD_BYTES = bytes(ord(chr(c).lower()) if chr(c).lower() in _ALNUM else 32
+                    for c in range(128)) + b" " * 128
+
+
+def _ascii_lower(text):
+    """UTF-8 of `text`, lower-cased as far as [a-z0-9] can tell."""
+    # The dotted capital I and the Kelvin sign are the only characters outside
+    # ASCII whose lower case contains ASCII letters.
+    if "İ" in text or "K" in text:
+        text = text.lower()
+    return text.encode("utf-8", "surrogatepass").lower()
+
+
+def _words(text):
+    """re.findall(r"[a-z0-9]+", text.lower()), at memory speed."""
+    return _ascii_lower(text).translate(_WORD_BYTES).decode("ascii").split()
 
 
 def _tokens(text):
-    return {w for w in re.findall(r"[a-z0-9]+", text.lower())
-            if (len(w) > 2 or w == "no") and w not in TEXT_STOPWORDS}
+    return set(_words(text)) - _DROPPED
+
+
+def _contained(text, words):
+    """The members of `words` (as `_tokens` makes them) that occur in `text`.
+
+    Answers a few questions about a document without tokenizing it.
+    """
+    data, found = _ascii_lower(text), set()
+    for word in words:
+        needle = word.encode("ascii")
+        at = data.find(needle)
+        while at >= 0:
+            end = at + len(needle)
+            if (_WORD_BYTES[data[at - 1]] == 32 if at else True) and (
+                    end == len(data) or _WORD_BYTES[data[end]] == 32):
+                found.add(word)
+                break
+            at = data.find(needle, at + 1)
+    return found
+
+
+# The text index. A corpus is a list of documents in key order, each with a
+# stamp that identifies its text. A segment is one immutable file of posting
+# lists over the documents it was built from; a document is answered from a
+# segment only while key and stamp both still match, and read directly
+# otherwise, so an edit costs one document and nothing can go stale. Files are
+# replaced whole and never written in place: readers take no lock, and an
+# unreadable, foreign or missing file only means more direct reading.
+#
+#   titles   words of title + id                  similar_nodes
+#   nodes    words of title + id, and of the body search
+#   notes    words of file name, and of the text  search --notes, context
+#   claims   words and adjacent word pairs        duplicates, compose hints
+#
+# Each corpus has a base file and a small "-recent" one for what changed since.
+TEXT_FORMAT = 1
+TEXT_SCAN = 256  # documents read directly before indexing them pays off
+# A file edited twice within one clock tick keeps its stamp, so text this fresh
+# is never stored; two seconds covers the coarsest file systems.
+_TEXT_SETTLED = time.time_ns() - 2_000_000_000
+_TEXT_ERRORS = (OSError, sqlite3.Error, ValueError, TypeError, IndexError,
+                KeyError, OverflowError, MemoryError)
+
+
+_TEXT_DAMAGED = set()  # index files this process found unreadable
+
+
+class _DamagedIndex(Exception):
+    """An index file opened well and failed in the middle of a question."""
+
+
+def _despite_damage(ask):
+    """`ask()`, once more without each index file that turns out damaged."""
+    while True:
+        try:
+            return ask()
+        except _DamagedIndex as e:
+            _TEXT_DAMAGED.add(e.args[0])
+
+
+def _text_version():
+    return f"{TEXT_FORMAT} {__version__} {sys.byteorder}"
+
+
+def _popcount(bits):
+    return bits.bit_count() if hasattr(bits, "bit_count") else bin(bits).count("1")
+
+
+def _flags(bits, size):
+    """The bitmap as a string of "0" and "1", document 0 first."""
+    return bin(bits | 1 << size)[:2:-1]
+
+
+def _ones(bits, limit=-1):
+    """Positions of the set bits, lowest first; at most `limit` when >= 0."""
+    out = []
+    if 0 <= limit < 32:
+        while bits and len(out) < limit:
+            low = bits & -bits
+            out.append(low.bit_length() - 1)
+            bits ^= low
+        return out
+    text = bin(bits)[:1:-1]
+    at = text.find("1")
+    while at >= 0 and len(out) != limit:
+        out.append(at)
+        at = text.find("1", at + 1)
+    return out
+
+
+def _counters(bitmaps):
+    """Add up bitmaps column by column: the binary digits of every document's
+    count, as one bitmap per digit."""
+    planes = []
+    for carry in bitmaps:
+        for i, plane in enumerate(planes):
+            if not carry:
+                break
+            planes[i], carry = plane ^ carry, plane & carry
+        if carry:
+            planes.append(carry)
+    return planes
+
+
+def _counted(planes, count, among):
+    """Documents in `among` whose count is exactly `count`."""
+    if count >> len(planes):
+        return 0
+    for i, plane in enumerate(planes):
+        among &= plane if count >> i & 1 else ~plane
+        if not among:
+            break
+    return among
+
+
+class _Segment:
+    """Posting lists over numbered documents, in memory or in one file.
+
+    A list is stored as document numbers while that is shorter than a bitmap
+    of the corpus, and as the bitmap from there on.
+    """
+
+    def __init__(self, keys, stamps, db=None, name=None):
+        self.keys, self.stamps, self.db, self.name = keys, stamps, db, name
+        self.rows = {}
+        self.size = (len(keys) + 7) // 8
+        self.code = "H" if len(keys) <= 1 << 16 else "I"
+        self.pair_code = "H"  # width of the word ids in pair lists
+        self._bits, self._holders, self._pairs = {}, {}, {}
+
+    def __del__(self):
+        if self.db is not None:
+            self.db.close()
+
+    @classmethod
+    def open(cls, name):
+        if name in _TEXT_DAMAGED:
+            return None
+        path = os.path.join(CACHE_DIR, f"text-{name}.sqlite3")
+        for char, escape in (("%", "%25"), ("?", "%3f"), ("#", "%23")):
+            path = path.replace(char, escape)
+        db = None
+        try:
+            # immutable: the file is only ever replaced, so skip all locking
+            db = sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True)
+            meta = dict(db.execute("SELECT key, value FROM meta"))
+            if meta["version"] != _text_version():
+                raise ValueError("another version's index")
+            keys = meta["keys"].decode("utf-8", "surrogatepass").split("\0")
+            stamps = meta["stamps"].decode("utf-8", "surrogatepass").split("\0")
+            if len(keys) != len(stamps):
+                raise ValueError("damaged index")
+            segment = cls(keys, stamps, db, name)
+            segment.pair_code = meta["pair_code"]
+            return segment
+        except _TEXT_ERRORS:
+            if db is not None:
+                db.close()
+            return None
+
+    def write(self, name):
+        fd, tmp = tempfile.mkstemp(prefix=f"text-{name}-", suffix=".tmp",
+                                   dir=CACHE_DIR)
+        db = None
+        try:
+            db = sqlite3.connect(tmp)
+            db.executescript("""
+                PRAGMA journal_mode=OFF;
+                PRAGMA synchronous=OFF;
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+                CREATE TABLE words (word TEXT PRIMARY KEY, id INTEGER,
+                                    a BLOB, b BLOB) WITHOUT ROWID;
+            """)
+            db.executemany("INSERT INTO meta VALUES (?, ?)", [
+                ("version", _text_version()), ("pair_code", self.pair_code),
+                ("keys", "\0".join(self.keys).encode("utf-8", "surrogatepass")),
+                ("stamps", "\0".join(self.stamps).encode("utf-8", "surrogatepass"))])
+            db.executemany("INSERT INTO words VALUES (?, ?, ?, ?)", (
+                (word, *self.rows[word]) for word in sorted(self.rows)))
+            db.commit()
+            db.close()
+            db = None
+            os.fsync(fd)  # a crash must not leave a renamed but empty file
+            os.replace(tmp, os.path.join(CACHE_DIR, f"text-{name}.sqlite3"))
+            _TEXT_DAMAGED.discard(name)
+        finally:
+            os.close(fd)
+            if db is not None:
+                db.close()
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+
+    def pack(self, numbers):
+        from array import array
+        if len(numbers) * array(self.code).itemsize < self.size:
+            return array(self.code, numbers).tobytes()
+        bits = bytearray(self.size)
+        for i in numbers:
+            bits[i >> 3] |= 1 << (i & 7)
+        return bytes(bits)
+
+    def row(self, word):
+        """(id, a, b) of a word; blobs are None when it has no such list."""
+        row = self.rows.get(word)
+        if row is None:
+            if self.db is not None:
+                try:
+                    row = self.db.execute(
+                        "SELECT id, a, b FROM words WHERE word = ?",
+                        (word,)).fetchone()
+                except sqlite3.Error:
+                    raise _DamagedIndex(self.name) from None
+            row = self.rows[word] = row or (None, None, None)
+        return row
+
+    def numbers(self, blob):
+        """The document numbers in a stored list."""
+        if not blob:
+            return ()
+        if len(blob) == self.size:
+            return _ones(int.from_bytes(blob, "little"))
+        from array import array
+        out = array(self.code)
+        out.frombytes(blob)
+        return out
+
+    def bits(self, word, column=1):
+        """The documents containing `word`, as a bitmap."""
+        bits = self._bits.get((word, column))
+        if bits is None:
+            blob = self.row(word)[column] or b""
+            if len(blob) != self.size:
+                data = bytearray(self.size)
+                for i in self.numbers(blob):
+                    data[i >> 3] |= 1 << (i & 7)
+                blob = data
+            bits = self._bits[word, column] = int.from_bytes(blob, "little")
+        return bits
+
+    def key_bit(self, key):
+        """Bitmap of the one document with this key, or 0."""
+        from bisect import bisect_left
+        i = bisect_left(self.keys, key)
+        return 1 << i if i < len(self.keys) and self.keys[i] == key else 0
+
+    def holders(self, feature):
+        """Numbers of the documents with a word, or a (word, next word) pair."""
+        found = self._holders.get(feature)
+        if found is None:
+            if isinstance(feature, str):
+                found = self.numbers(self.row(feature)[1])
+            else:
+                found = self.pair(*feature)
+            self._holders[feature] = found
+        return found
+
+    def pair(self, first, second):
+        from array import array
+        from bisect import bisect_left, bisect_right
+        want, blob = self.row(second)[0], self.row(first)[2]
+        if want is None or not blob:
+            return ()
+        table = self._pairs.get(first)
+        if table is None:
+            split = len(blob) // (array(self.pair_code).itemsize
+                                  + array(self.code).itemsize)
+            split *= array(self.pair_code).itemsize
+            blob = memoryview(blob)
+            table = self._pairs[first] = (blob[:split].cast(self.pair_code),
+                                          blob[split:].cast(self.code))
+        words, numbers = table
+        at = bisect_left(words, want)
+        return numbers[at:bisect_right(words, want, at)]
+
+    def align(self, keys, stamps, wanted):
+        """Which of documents `wanted` this segment knows in their current
+        version: (bitmap over the segment, the rest of `wanted`)."""
+        if (len(wanted) == len(self.keys) == len(keys) and keys == self.keys
+                and stamps == self.stamps):
+            return (1 << len(keys)) - 1, []
+        at = dict(zip(self.keys, range(len(self.keys))))
+        live, rest = bytearray(b"0") * len(self.keys), []
+        for i in wanted:
+            k = at.get(keys[i])
+            if k is not None and self.stamps[k] == stamps[i]:
+                live[~k] = 49  # "1", counted from the right as int() reads it
+            else:
+                rest.append(i)
+        return int(live or b"0", 2), rest
+
+
+def _text_segments(name, keys, stamps, build, settled=None, otherwise="scan"):
+    """Segments that between them know the current version of the corpus:
+    ([(segment, bitmap of its live documents)], indices nobody knows).
+
+    `build(indices)` indexes documents; `settled(i)` says a stamp can be
+    trusted later. One process builds while the others do as `otherwise` says:
+    "scan" the unknown documents, "build" a private index because that is
+    cheap, or "wait" for the builder because everything else is dearer.
+    """
+    def covered():
+        parts, rest = [], range(len(keys))
+        for tier in (name, name + "-recent"):
+            segment = _Segment.open(tier) if rest else None
+            if segment is not None:
+                live, rest = segment.align(keys, stamps, rest)
+                if live:
+                    parts.append((segment, live, tier))
+        return parts, rest
+
+    def outdated():
+        return [i for i in rest if stamps[i] and (settled is None or settled(i))]
+
+    parts, rest = covered()
+    fresh = outdated()
+    if len(fresh) > TEXT_SCAN:
+        lock = _text_lock(name, 60.0 if otherwise == "wait" else 0.0)
+        try:
+            if lock is not None:
+                parts, rest = covered()  # somebody may just have finished
+                fresh = outdated()
+            if len(fresh) > TEXT_SCAN and (lock is not None or otherwise != "scan"):
+                base = [part for part in parts if part[2] == name]
+                known = [i for part in base for i in
+                         part[0].align(keys, stamps, range(len(keys)))[1]]
+                tier = name
+                if base and len(known) <= len(keys) // 8 + TEXT_SCAN:
+                    tier, wanted = name + "-recent", set(known)
+                else:
+                    base, wanted = [], set(range(len(keys)))
+                skip = set(rest).difference(fresh)
+                chosen = [i for i in range(len(keys)) if i in wanted and i not in skip]
+                segment = build(chosen)
+                if lock is not None:
+                    try:
+                        segment.write(tier)
+                    except _TEXT_ERRORS:
+                        pass  # a full or read-only disk: this run still has it
+                parts = base + [(segment, (1 << len(chosen)) - 1, tier)]
+                rest = sorted(skip)
+        finally:
+            if lock is not None:
+                lock.close()
+    return [(segment, live) for segment, live, _ in parts], list(rest)
+
+
+def _text_lock(name, patience):
+    """The right to build one index, or None when it cannot be had in time."""
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        lock = open(os.path.join(CACHE_DIR, f"text-{name}.lock"), "a")
+    except OSError:
+        return None
+    give_up = time.monotonic() + patience
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            if time.monotonic() >= give_up:
+                lock.close()
+                return None
+            time.sleep(0.05)
+    for fn in os.listdir(CACHE_DIR):  # left by a builder that was killed
+        if fn.startswith(f"text-{name}-") and fn.endswith(".tmp"):
+            try:
+                os.unlink(os.path.join(CACHE_DIR, fn))
+            except OSError:
+                pass
+    return lock
+
+
+def _index_words(keys, stamps, texts):
+    """A segment over (heading, body) texts: the documents with a word in the
+    heading, and those with it anywhere. With body None only headings are
+    indexed, along with how many words each has."""
+    segment = _Segment(keys, stamps)
+    heads, fulls, sizes = {}, {}, {}
+    for i, (heading, body) in enumerate(texts):
+        head = _tokens(heading)
+        for word in head:
+            heads.setdefault(word, []).append(i)
+        if body is None:
+            sizes.setdefault(f"#{len(head)}", []).append(i)
+            continue
+        for word in head | _tokens(body):
+            if word in fulls:
+                fulls[word].append(i)
+            else:
+                fulls[word] = [i]
+    for word in fulls or heads:
+        segment.rows[word] = (None,
+                              segment.pack(heads[word]) if word in heads else None,
+                              segment.pack(fulls[word]) if fulls else None)
+    for size, numbers in sizes.items():
+        segment.rows[size] = (None, segment.pack(numbers), None)
+    return segment
+
+
+def _index_pairs(keys, stamps, texts):
+    """A segment over plain texts: the documents with a word, and for each word
+    every (following word, document), sorted, as two parallel arrays."""
+    from array import array
+    segment = _Segment(keys, stamps)
+    ids, holders, following = {}, [], []
+    shift = len(keys).bit_length()
+    for i, text in enumerate(texts):
+        words = [word for word in _words(text) if word not in _DROPPED]
+        for word in set(words):
+            if word not in ids:
+                ids[word] = len(ids)
+                holders.append([])
+                following.append([])
+            holders[ids[word]].append(i)
+        numbers = [ids[word] for word in words]
+        for a, b in set(zip(numbers, numbers[1:])):
+            following[a].append(b << shift | i)
+    segment.pair_code = "H" if len(ids) <= 1 << 16 else "I"
+    mask = (1 << shift) - 1
+    for word, n in ids.items():
+        entries = sorted(following[n])
+        following[n] = None
+        segment.rows[word] = (
+            n, segment.pack(holders[n]),
+            array(segment.pair_code, [e >> shift for e in entries]).tobytes()
+            + array(segment.code, [e & mask for e in entries]).tobytes())
+    return segment
+
+
+def _node_stamps(graph, nodes):
+    """The file version each node was read from; "" when it is not known, or
+    when the node does not come from the working tree."""
+    if not nodes or os.path.dirname(nodes[0].path) != RESEARCH_DIR:
+        return [""] * len(nodes)
+    if hasattr(nodes[0], "sig"):
+        return ["%d %d %d" % n.sig[1:] if n.sig else "" for n in nodes]
+    # the manifest is only kept when it was the same before and after loading
+    manifest = {e[0]: "%d %d %d" % tuple(e[1:])
+                for e in getattr(graph, "source_manifest", None) or ()}
+    return [manifest.get(n.id + ".md", "") for n in nodes]
+
+
+def _settled(stamp):
+    return int(stamp.split(" ", 1)[0]) < _TEXT_SETTLED
+
+
+def _load_bodies(nodes):
+    prefetch = globals().get("prefetch_bodies")
+    if prefetch is not None:
+        prefetch(nodes)
+
+
+class TitleIndex:
+    """`nodes` prepared for many `similar_nodes` calls: pass it in their place.
+
+    It describes the nodes as they were at the first call."""
+
+    def __init__(self, nodes):
+        self.nodes = nodes
+        self._views = {}
+
+    def view(self, kinds):
+        """(segments, [(node, title words)] outside them, nodes by id)"""
+        key = None if not kinds else tuple(kinds)
+        if key not in self._views:
+            nodes = [n for n in self.nodes.values() if not kinds or n.kind in kinds]
+            parts, rest = [], nodes
+            if len(nodes) > TEXT_SCAN:
+                nodes.sort(key=lambda n: n.id)
+                ids = [n.id for n in nodes]
+                # keyed on the title itself, so any graph's nodes will do
+                stamps = [n.title.replace("\0", " ") for n in nodes]
+
+                def build(chosen):
+                    return _index_words(
+                        [ids[i] for i in chosen], [stamps[i] for i in chosen],
+                        ((stamps[i] + " " + ids[i], None) for i in chosen))
+                parts, rest = _text_segments("titles", ids, stamps, build,
+                                             otherwise="build")
+                rest = [nodes[i] for i in rest]
+            self._views[key] = (
+                parts, [(n, _tokens(n.title + " " + n.id)) for n in rest],
+                {n.id: n for n in nodes} if parts else {})
+        return self._views[key]
+
+    def forget_damaged(self):
+        self._views = {key: view for key, view in self._views.items() if not any(
+            segment.name in _TEXT_DAMAGED for segment, _ in view[0])}
 
 
 def similar_nodes(text, nodes, kinds=None, limit=5, threshold=0.5, exclude=(),
                   min_overlap=2):
     t = _tokens(text)
+    if not t:
+        return []
+    index = nodes if isinstance(nodes, TitleIndex) else TitleIndex(nodes)
+
+    def ask():
+        if _TEXT_DAMAGED:
+            index.forget_damaged()
+        return _similar_nodes(t, index.view(kinds), limit, threshold, exclude,
+                              min_overlap)
+    return _despite_damage(ask)
+
+
+def _similar_nodes(t, view, limit, threshold, exclude, min_overlap):
+    parts, rest, by_id = view
     out = []
-    for n in nodes.values():
-        if (kinds and n.kind not in kinds) or n.id in exclude:
-            continue
-        u = _tokens(n.title + " " + n.id.replace("-", " "))
-        if not t or not u:
+    for n, u in rest:
+        if not u or n.id in exclude:
             continue
         inter = len(t & u)
         score = inter / min(len(t), len(u))
         if inter >= min_overlap and score >= threshold:
             out.append((round(score, 2), n))
+    for segment, live in parts:
+        # The same scores for a whole segment at once: the documents that share
+        # exactly k words, cut by title length, form one bitmap per score.
+        for nid in exclude:
+            live &= ~segment.key_bit(nid)
+        sizes = {}
+        for m in range(1, len(t)):
+            sizes[m] = segment.bits(f"#{m}") & live
+        sizes[len(t)] = live & ~segment.bits("#0")
+        for m in range(1, len(t)):
+            sizes[len(t)] &= ~sizes[m]
+        planes = _counters([segment.bits(word) for word in t])
+        ranked = {}
+        for inter in range(max(0, min_overlap), len(t) + 1):
+            among = _counted(planes, inter, live)
+            if not among:
+                continue
+            for m, sized in sizes.items():
+                score = inter / m
+                if inter <= m and score >= threshold and among & sized:
+                    score = round(score, 2)
+                    ranked[score] = ranked.get(score, 0) | among & sized
+        found = []
+        for score in sorted(ranked, reverse=True):
+            # numbered in id order, so the lowest bits win a tie
+            found += [(score, by_id[segment.keys[i]]) for i in _ones(
+                ranked[score], limit - len(found) if limit >= 0 else -1)]
+            if len(found) >= limit >= 0:
+                break
+        out += found
     return sorted(out, key=lambda x: (-x[0], x[1].id))[:limit]
 
 
@@ -2432,24 +2983,26 @@ def semantic_vectors(claims, only_ids=None, titles_only=False):
     index much larger while mostly clustering shared proof vocabulary.
     """
     import math
+    from collections import Counter
 
-    def feats(text):
-        words = [w for w in re.findall(r"[a-z0-9]+", text.lower())
-                 if (len(w) > 2 or w == "no") and w not in TEXT_STOPWORDS]
+    def feats(claim):
+        words = [w for w in _words(claim.title if titles_only else
+                                   claim.title + " " + claim.body)
+                 if w not in _DROPPED]
         return set(words) | {a + "_" + b for a, b in zip(words, words[1:])}
 
-    selected = set(claims) if only_ids is None else set(only_ids)
-    def claim_text(claim):
-        return claim.title if titles_only else claim.title + " " + claim.body
-
-    docs = {cid: feats(claim_text(claims[cid]))
-            for cid in selected}
-    relevant = set().union(*docs.values()) if docs else set()
-    df = {}
-    for cid, claim in claims.items():
-        toks = docs[cid] if cid in docs else feats(claim_text(claim))
-        for t in toks & relevant:
-            df[t] = df.get(t, 0) + 1
+    if not titles_only:
+        _load_bodies(claims.values())
+    selected = claims if only_ids is None else set(only_ids)
+    docs = {cid: feats(claims[cid]) for cid in selected}
+    df = Counter()
+    for toks in docs.values():
+        df.update(toks)
+    if len(docs) < len(claims):
+        relevant = set(df)
+        for cid, claim in claims.items():
+            if cid not in docs:
+                df.update(feats(claim) & relevant)
     N = max(1, len(claims))
     # program-wide jargon carries no signal — but on a young graph a
     # proportional cutoff discards everything (in five claims, any word used
@@ -2459,21 +3012,131 @@ def semantic_vectors(claims, only_ids=None, titles_only=False):
     # smoothed idf: log(N/df) is exactly 0 for a token every document has,
     # so an unsmoothed weighting gives two identical claims a zero vector
     # and a cosine of 0 — the one pair it most needs to score 1
+    weight = {n: math.log(1 + N / n) for n in set(df.values()) if n <= cutoff}
     vectors = {}
     for cid in list(docs):
         toks = docs.pop(cid)
-        vectors[cid] = {t: math.log(1 + N / df[t])
-                        for t in toks if df[t] <= cutoff}
+        vectors[cid] = {t: weight[df[t]] for t in toks if df[t] in weight}
     return vectors
+
+
+class _ClaimText:
+    """`semantic_vectors` of single claims, without reading all the others.
+
+    How many claims contain a word or a pair of adjacent words comes from the
+    index, corrected for the claims that changed since it was built. Pairs are
+    tuples here and "a_b" in `semantic_vectors`; the weights are the same.
+    """
+
+    def __init__(self, graph):
+        from collections import Counter
+        self.claims = graph.claims
+        self.total = max(1, len(self.claims))
+        self.cutoff = max(3.0, 0.35 * self.total)
+        ids = sorted(self.claims)
+        nodes = [self.claims[cid] for cid in ids]
+        stamps = _node_stamps(graph, nodes)
+
+        def build(chosen):
+            _load_bodies([nodes[i] for i in chosen])
+            return _index_pairs(
+                [ids[i] for i in chosen], [stamps[i] for i in chosen],
+                (nodes[i].title + " " + nodes[i].body for i in chosen))
+        parts, rest = _text_segments("claims", ids, stamps, build,
+                                     lambda i: _settled(stamps[i]), "wait")
+        self.parts = [(segment, live,
+                       frozenset(_ones(live ^ (1 << len(segment.keys)) - 1)))
+                      for segment, live in parts]
+        _load_bodies([nodes[i] for i in rest])
+        self.rest = {ids[i]: self.features(ids[i]) for i in rest}
+        self.changed = Counter()
+        for features in self.rest.values():
+            self.changed.update(features)
+        self._df, self._vectors = {}, {}
+
+    def features(self, cid):
+        claim = self.claims[cid]
+        words = [w for w in _words(claim.title + " " + claim.body)
+                 if w not in _DROPPED]
+        return set(words) | set(zip(words, words[1:]))
+
+    def df(self, feature):
+        n = self._df.get(feature)
+        if n is None:
+            n = self.changed.get(feature, 0)
+            for segment, live, dead in self.parts:
+                numbers = segment.holders(feature)
+                n += len(numbers)
+                if dead:
+                    n -= sum(1 for i in numbers if i in dead)
+            self._df[feature] = n
+        return n
+
+    def vector(self, cid):
+        import math
+        vector = self._vectors.get(cid)
+        if vector is None:
+            features = self.rest.get(cid) or self.features(cid)
+            vector = self._vectors[cid] = {
+                f: math.log(1 + self.total / self.df(f))
+                for f in features if self.df(f) <= self.cutoff}
+        return vector
+
+
+def nearest_established(graph, new_ids, limit=3, floor=0.12):
+    """{id: [(cosine, established id), ...]}, best first, for claims `new_ids`:
+    the established claims whose complete text is most like theirs."""
+    return _despite_damage(lambda: _nearest_established(graph, new_ids, limit, floor))
+
+
+def _nearest_established(graph, new_ids, limit, floor):
+    import math
+    out = {}
+    text = _ClaimText(graph) if new_ids else None
+    for cid in new_ids:
+        mine = text.vector(cid)
+        length = math.sqrt(math.fsum(w * w for w in mine.values()))
+        shared = []  # (approximate dot product, established id)
+        for segment, live, _ in text.parts:
+            dots = [0.0] * len(segment.keys)
+            for feature, weight in mine.items():
+                weight *= weight
+                for i in segment.holders(feature):
+                    dots[i] += weight
+            shared += [(dot, oid) for dot, oid, flag in zip(
+                           dots, segment.keys, _flags(live, len(dots)))
+                       if dot and flag == "1" and oid in graph.established]
+        for oid, features in text.rest.items():
+            if oid in graph.established:
+                dot = sum(mine[f] ** 2 for f in features if f in mine)
+                if dot:
+                    shared.append((dot, oid))
+        # Both vectors weigh a shared word alike, so the other claim is at
+        # least as long as what it shares: cosine <= sqrt(dot) / length. Going
+        # down that bound, stop once nobody left can enter the list.
+        shared.sort(reverse=True)
+        best = []
+        for dot, oid in shared:
+            bound = math.sqrt(dot) / length + 1e-9
+            if bound < floor or (len(best) == limit and bound < best[-1][0]):
+                break
+            if oid != cid:
+                score = cosine(mine, text.vector(oid))
+                if score >= floor:
+                    best = sorted(best + [(score, oid)], reverse=True)[:limit]
+        out[cid] = best
+    return out
 
 
 def cosine(u, v):
     import math
     if len(v) < len(u):
         u, v = v, u
-    num = sum(w * v.get(t, 0.0) for t, w in u.items())
-    du = math.sqrt(sum(w * w for w in u.values()))
-    dv = math.sqrt(sum(w * w for w in v.values()))
+    # fsum rounds once, whatever the order: a plain sum follows the set order of
+    # the words, which would let the hash seed pick between equal neighbours
+    num = math.fsum(w * v[t] for t, w in u.items() if t in v)
+    du = math.sqrt(math.fsum(w * w for w in u.values()))
+    dv = math.sqrt(math.fsum(w * w for w in v.values()))
     return num / (du * dv) if du and dv else 0.0
 
 
@@ -2498,18 +3161,25 @@ def semantic_affinity(vecs, threshold=0.16, per_node=3,
     pairs = []
     for cid, vector in vecs.items():
         votes = {}
-        rare = sorted((token for token in vector
-                       if 1 < len(postings[token]) <= candidate_posting),
-                      key=lambda token: len(postings[token]))
+        rare = [token for token in vector
+                if 1 < len(postings[token]) <= candidate_posting]
+        rare.sort(key=lambda token: len(postings[token]))
         for token in rare[:candidate_features]:
             peers = postings[token]
             weight = vector[token]
             for other in peers:
                 if other > cid:
                     votes[other] = votes.get(other, 0.0) + weight * vecs[other][token]
-        candidates = sorted(votes, key=lambda other: (votes[other], other),
-                            reverse=True)[:candidate_limit]
+        candidates = votes
+        if len(votes) > candidate_limit:
+            candidates = sorted(votes, key=lambda other: (votes[other], other),
+                                reverse=True)[:candidate_limit]
+        length = norms[cid]
         for other in candidates:
+            # shared features cannot outweigh the shorter vector
+            if (min(length, norms[other]) + 1e-9
+                    < threshold * max(length, norms[other])):
+                continue
             left, right = vector, vecs[other]
             if len(right) < len(left):
                 left, right = right, left
@@ -2581,45 +3251,66 @@ DUP_LEXICAL, DUP_MEANING = 0.6, 0.25
 HINT_LIMIT = 10  # a wall of hints is read as one hint and then skipped
 
 
-def duplicate_findings(graph, only_ids=None, vecs=None):
-    """(claim, candidate, score) triples not answered by distinct_from."""
-    toks = {cid: _tokens(c.title) for cid, c in graph.claims.items()}
+def _similar_titles(claims, only_ids):
+    """(cid, oid) with title words overlapping by DUP_LEXICAL or more, each
+    unordered pair once, in claim order.
+
+    Two such sets share at least that fraction of either one. So order all
+    words from rare to common: one of the few rarest of each set, as many as it
+    could do without and one more, is in the other's few rarest too.
+    """
+    import math
+    from collections import Counter
+    toks = {cid: _tokens(c.title) for cid, c in claims.items()}
+    seen = Counter()
+    for words in toks.values():
+        seen.update(words)
+
+    def rarest(words):
+        keep = len(words) - math.ceil(DUP_LEXICAL * len(words) - 1e-9) + 1
+        return sorted(words, key=lambda word: (seen[word], word))[:keep]
+
+    probes = {cid: rarest(toks[cid]) for cid in claims
+              if only_ids is None or cid in only_ids}
+    wanted = {word for words in probes.values() for word in words}
     postings = {}
     for cid, words in toks.items():
-        for word in words:
+        for word in probes[cid] if only_ids is None else words & wanted:
             postings.setdefault(word, []).append(cid)
-    candidates = []
-    for cid, c in graph.claims.items():
-        if only_ids is not None and cid not in only_ids:
-            continue
-        df = c.meta.get("distinct_from") or {}
-        overlap = {}
-        for word in toks[cid]:
-            for oid in postings[word]:
-                overlap[oid] = overlap.get(oid, 0) + 1
-        for oid in sorted(overlap):
-            if oid == cid or overlap[oid] < 2:
-                continue
-            cand = graph.claims[oid]
-            if oid in df or cid in (cand.meta.get("distinct_from") or {}):
-                continue
-            if oid < cid and (only_ids is None or oid in only_ids):
+    for cid, words in probes.items():
+        mine = toks[cid]
+        for oid in sorted({oid for word in words for oid in postings[word]}):
+            if oid == cid or (oid < cid and oid in probes):
                 continue  # report each unordered pair once
-            if len(toks[cid] & toks[oid]) / len(toks[cid] | toks[oid]) < DUP_LEXICAL:
-                continue
-            left_params = _parameter_signature(c.title)
-            right_params = _parameter_signature(cand.title)
-            if (left_params or right_params) and left_params != right_params:
-                continue
-            if (_negation_signature(c.title + " " + c.id)
-                    != _negation_signature(cand.title + " " + cand.id)):
-                continue
+            shared = len(mine & toks[oid])
+            if shared >= 2 and not (shared / (len(mine) + len(toks[oid]) - shared)
+                                    < DUP_LEXICAL):
+                yield cid, oid
+
+
+def duplicate_findings(graph, only_ids=None, vecs=None):
+    """(claim, candidate, score) triples not answered by distinct_from."""
+    candidates, signatures = [], {}
+
+    def signature(cid):  # a family of n variants meets in n^2 pairs
+        if cid not in signatures:
+            c = graph.claims[cid]
+            signatures[cid] = (_parameter_signature(c.title),
+                               _negation_signature(c.title + " " + c.id))
+        return signatures[cid]
+
+    for cid, oid in _similar_titles(graph.claims, only_ids):
+        if (signature(cid) == signature(oid)
+                and oid not in (graph.claims[cid].meta.get("distinct_from") or {})
+                and cid not in (graph.claims[oid].meta.get("distinct_from") or {})):
             candidates.append((cid, oid))
     if not candidates:
         return []
     if vecs is None:
-        involved = {cid for pair in candidates for cid in pair}
-        vecs = semantic_vectors(graph.claims, only_ids=involved)
+        def ask():
+            text = _ClaimText(graph)
+            return {cid: text.vector(cid) for pair in candidates for cid in pair}
+        vecs = _despite_damage(ask)
     out = []
     for cid, oid in candidates:
         score = cosine(vecs.get(cid, {}), vecs.get(oid, {}))
@@ -3143,21 +3834,69 @@ def lock_attempts():
     return counts
 
 
-def notes_mentioning(nid, limit=5):
-    hits = []
-    if not os.path.isdir(NOTES_DIR):
-        return hits
+def _note_files():
+    """(path from the root, absolute path, stamp) of every searchable note, in
+    path order."""
+    out, root = [], os.path.relpath(NOTES_DIR, REPO)
     for base, _, files in os.walk(NOTES_DIR):
         for fn in files:
             if not fn.endswith((".md", ".txt")):
                 continue
-            p = os.path.join(base, fn)
+            path = os.path.join(base, fn)
             try:
-                if nid in open(p, encoding="utf-8", errors="ignore").read():
-                    hits.append(os.path.relpath(p, REPO))
+                st = os.stat(path)
             except OSError:
-                pass
-    return sorted(hits)[:limit]
+                continue
+            out.append((root + path[len(NOTES_DIR):], path,
+                        f"{st.st_mtime_ns} {st.st_size} {st.st_ino}"))
+    return sorted(out)
+
+
+def _note_text(path):
+    """The text of a note, "" when it cannot be read."""
+    try:
+        with open(path, "rb") as f:
+            return f.read().decode("utf-8", "ignore")
+    except OSError:
+        return ""
+
+
+def _note_segments(notes):
+    def build(chosen):
+        return _index_words(
+            [notes[i][0] for i in chosen], [notes[i][2] for i in chosen],
+            ((os.path.basename(notes[i][1]), _note_text(notes[i][1]))
+             for i in chosen))
+    return _text_segments("notes", [note[0] for note in notes],
+                          [note[2] for note in notes], build,
+                          lambda i: _settled(notes[i][2]))
+
+
+def notes_mentioning(nid, limit=5):
+    """Notes whose text contains `nid`, even inside a longer name."""
+    return _despite_damage(lambda: _notes_mentioning(nid, limit))
+
+
+def _notes_mentioning(nid, limit):
+    notes = _note_files()
+    parts, rest = _note_segments(notes) if len(notes) > TEXT_SCAN else (
+        [], range(len(notes)))
+    maybe = {notes[i][0] for i in rest}
+    # A part of the id with a hyphen on both sides is a whole word of any note
+    # that mentions it. The outer two may run on into a longer word, and parts
+    # too short or too common to be indexed say nothing.
+    inner = [word for word in nid.split("-")[1:-1] if word and word not in _DROPPED]
+    for segment, live in parts:
+        for word in inner:
+            live &= segment.bits(word, 2)
+        maybe.update(segment.keys[i] for i in _ones(live))
+    hits = []
+    for rel, path, _ in notes:
+        if len(hits) == limit:
+            break
+        if rel in maybe and nid in _note_text(path):
+            hits.append(rel)
+    return hits
 
 
 def unknown_node(graph, nid):
@@ -6692,33 +7431,50 @@ def cmd_context(args):
                        "node_status": n.status, "packet": packet}, packet)
 
 
-def _haystack(graph, with_notes):
-    """Everything searchable, tokenized once: (key, kind, status, title,
-    heading tokens, full tokens).
+def _haystack(graph, with_notes, words):
+    """Everything searchable, for questions made of `words`: indexed corpora as
+    (segment, live documents, describe), and a row (key, kind, status, title,
+    words in the heading, words anywhere) per document read directly.
 
-    A sweep asks several questions of the same corpus, so the corpus is built
-    one time per invocation rather than one time per question.
+    A sweep asks several questions of the same corpus, so the corpus is
+    consulted one time per invocation rather than one time per question. Title
+    and status always come from the compiled graph, never from the index.
     """
-    hay = []
-    for n in graph.nodes.values():
-        head = _tokens(n.title + " " + n.id.replace("-", " "))
-        hay.append((n.id, n.kind, n.status, n.title, head,
-                    head | _tokens(n.body)))
-    if with_notes and os.path.isdir(NOTES_DIR):
-        for base, _, files in os.walk(NOTES_DIR):
-            for fn in sorted(files):
-                if not fn.endswith((".md", ".txt")):
-                    continue
-                path = os.path.join(base, fn)
-                try:
-                    with open(path, encoding="utf-8", errors="ignore") as f:
-                        body = f.read()
-                except OSError:
-                    continue
-                head = _tokens(fn.replace("-", " ").replace("_", " "))
-                hay.append((os.path.relpath(path, REPO), "note", "-", fn,
-                            head, head | _tokens(body)))
-    return hay
+    corpora, rows = [], []
+    nodes = sorted(graph.nodes.values(), key=lambda n: n.id)
+    parts, rest = [], range(len(nodes))
+    if len(nodes) > TEXT_SCAN:
+        ids, stamps = [n.id for n in nodes], _node_stamps(graph, nodes)
+
+        def build(chosen):
+            _load_bodies([nodes[i] for i in chosen])
+            return _index_words(
+                [ids[i] for i in chosen], [stamps[i] for i in chosen],
+                ((nodes[i].title + " " + ids[i], nodes[i].body) for i in chosen))
+        parts, rest = _text_segments("nodes", ids, stamps, build,
+                                     lambda i: _settled(stamps[i]))
+
+    def node(nid):
+        n = graph.nodes[nid]
+        return n.kind, n.status, n.title
+    corpora += [(segment, live, node) for segment, live in parts]
+    rest = [nodes[i] for i in rest]
+    _load_bodies(rest)
+    for n in rest:
+        head = _tokens(n.title + " " + n.id) & words
+        rows.append((n.id, n.kind, n.status, n.title, head,
+                     head | _contained(n.body, words - head)))
+    if with_notes:
+        notes = _note_files()
+        parts, rest = _note_segments(notes)
+        corpora += [(segment, live, lambda key: ("note", "-", os.path.basename(key)))
+                    for segment, live in parts]
+        for i in rest:
+            key, path, _ = notes[i]
+            head = _tokens(os.path.basename(path)) & words
+            rows.append((key, "note", "-", os.path.basename(path), head,
+                         head | _contained(_note_text(path), words - head)))
+    return corpora, rows
 
 
 def _hit_rows(hits):
@@ -6738,16 +7494,40 @@ def _lexical_hits(query, hay, limit):
     q = _tokens(query)
     if not q:
         return []
+    corpora, rows = hay
     scored = []
-    for key, kind, status, title, head, full in hay:
+    for key, kind, status, title, head, full in rows:
         inhead, infull = len(q & head), len(q & full)
         if not infull:
             continue
         if len(q) > 1 and not inhead and infull < 2:
             continue
         scored.append(((inhead + infull) / (2 * len(q)), key, kind, status, title))
+    for segment, live, describe in corpora:
+        heads = [segment.bits(word, 1) & live for word in q]
+        fulls = [segment.bits(word, 2) & live for word in q]
+        once = twice = 0
+        for bits in fulls:
+            twice |= once & bits
+            once |= bits
+        matches = once if len(q) == 1 else twice
+        for bits in heads:
+            matches |= bits
+        planes, found = _counters(heads + fulls), []
+        for landed in range(2 * len(q), 0, -1):
+            if len(found) >= limit >= 0:
+                break
+            # numbered in key order, so the lowest bits win a tie
+            found += [(landed / (2 * len(q)), segment.keys[i]) for i in _ones(
+                _counted(planes, landed, matches), limit)]
+        scored += [(score, key, *describe(key)) for score, key in found]
     scored.sort(key=lambda x: (-x[0], x[1]))
     return scored[:limit]
+
+
+def _search(graph, queries, limit, with_notes):
+    hay = _haystack(graph, with_notes, _tokens(" ".join(queries)))
+    return [(query, _lexical_hits(query, hay, limit)) for query in queries]
 
 
 def cmd_search(args):
@@ -6761,18 +7541,19 @@ def cmd_search(args):
     # nothing. What `grep` cannot do, and the reason this command exists, is
     # the [kind/status] column: status is compiled, never stored.
     queries = list(dict.fromkeys(args.query))
-    hay = None if similar else _haystack(graph, args.notes)
     groups = []
-    for query in queries:
-        if similar:
+    if similar:
+        titles = TitleIndex(graph.nodes)
+        for query in queries:
             n = graph.nodes.get(query)
             text = (n.title + " " + n.body[:400]) if n else query
-            hits = [(score, m.id, m.kind, m.status, m.title) for score, m in
-                    similar_nodes(text, graph.nodes, limit=args.limit,
-                                  threshold=0.2, exclude={query}, min_overlap=1)]
-        else:
-            hits = _lexical_hits(query, hay, args.limit)
-        groups.append((query, hits))
+            groups.append((query, [
+                (score, m.id, m.kind, m.status, m.title) for score, m in
+                similar_nodes(text, titles, limit=args.limit,
+                              threshold=0.2, exclude={query}, min_overlap=1)]))
+    else:
+        groups = _despite_damage(
+            lambda: _search(graph, queries, args.limit, args.notes))
 
     empty = "(nothing similar)" if similar else "(no matches)"
     if len(groups) == 1:
