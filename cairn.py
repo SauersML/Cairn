@@ -1060,6 +1060,7 @@ class _Index:
     def __init__(self, path=None):
         self.logs, self.live, self.reads, self.file_id = [], {}, 0, None
         self.lint, self.solve, self.watch, self.derived = [], [], None, False
+        self.scan = None     # the listing this is a picture of, if exact
         self.fresh = {}      # row -> (frontmatter, body) not in any log yet
         self.committed = {}  # the same, for files that are exactly git blobs
         if path is None:
@@ -1564,6 +1565,8 @@ def _publish(index, shared, building):
     """Leave this clone's parses of committed files for the next clone."""
     records, sizes = index.records(), index.ints("size")
     mine = [i for i, r in enumerate(records) if r[-1]]
+    if not mine:                           # no git, or too small to bother
+        return
     whole = len(mine) == len(records)      # nothing here but committed files
     added = sum(1 for i in mine if i in index.committed)
     if added < SEED_MIN and not (whole and (
@@ -1678,6 +1681,67 @@ def _finish(graph, index, hit, started, **phases):
     return graph, graph.errors
 
 
+def _read_changed(scan, old, repo, lock):
+    """The table for what `scan` found, reading only files that neither `old`
+    nor another clone has parsed in that very version. Returns (index,
+    {row: Node just parsed}, shared index, lock to publish under)."""
+    rows = scan.rows()
+    known = ({sig[0]: (sig, r) for sig, r in zip(old.signatures(), old.records())}
+             if old else {})
+    found = [r if sig == row else None for row, (sig, r) in zip(
+        rows, (known.get(row[0], (None, None)) for row in rows))]
+    todo = [i for i, r in enumerate(found) if r is None]
+    index = _Index()
+    index.logs = list(old.logs) if old else []
+    shared = building = None
+    blobs = _git_blobs() if len(todo) >= SEED_MIN else {}
+    if blobs:
+        shared, seeds, building = _seed(scan, todo, blobs, lock)
+        theirs = shared.records() if seeds else []
+        for i, j in seeds.items():
+            r = theirs[j]
+            found[i] = r if r[6] == _NO_LOG else (
+                r[:6] + (r[6] + len(index.logs),) + r[7:])
+        index.logs += shared.logs if seeds else []
+
+    from hashlib import blake2b
+    kept, records, parsed = [], [], {}
+    for row, record in zip(rows, found):
+        if record is None:
+            name, errs, one = row[0], [], {}
+            path = os.path.join(scan.directory, name)
+            try:
+                text, raw, st = _read_source(path)
+            except FileNotFoundError:         # deleted since the scan
+                continue
+            load_node_text(text, path, one, errs, repo)
+            node, meta, sha = one.get(name[:-3]), b"", blobs.get(name, "")
+            if not (sha and st and _is_blob(raw, sha)):
+                sha = ""
+            # A version that may still change goes in under a signature no
+            # file has, so the next command reads it again.
+            row = _signature(name, st) if st else (name, 0, 0, 0)
+            if node is not None:
+                node.sig = row if st else None
+                meta = _dumps(node.meta).encode()
+                parsed[len(kept)] = node
+                index.fresh[len(kept)] = (meta, node.body.encode("utf-8"))
+                if sha:
+                    index.committed[len(kept)] = index.fresh[len(kept)]
+                if len(parsed) % 256 == 0 and (building or lock):
+                    (building or lock).beat()
+            record = (0, 0, 0, 0, 0, 0, _NO_LOG,
+                      blake2b(meta, digest_size=16).digest(),
+                      node.kind[0] if node else "-",
+                      node.title if node else "", errs, sha)
+        kept.append(row)
+        records.append(record)
+    index.assemble(kept, records)
+    if kept == rows:
+        index.scan = scan
+    return index, parsed, shared, building
+
+
 def _compile_cached(research_dir, repo, use_cache, started):
     """compile_graph for this checkout's own research/, reusing what it can.
     Raises whatever goes wrong; the caller then compiles from scratch."""
@@ -1704,75 +1768,22 @@ def _compile_cached(research_dir, repo, use_cache, started):
             if not lock.busy:
                 break
 
-    parsed, building, blobs, shared = {}, None, {}, None
+    index, parsed, shared, building = (
+        (old, {}, None, None) if same else _read_changed(scan, old, repo, lock))
     before = (old.lint, old.solve) if same else None
-    if same:
-        new = old
-    else:
-        rows, records, kept = scan.rows(), [], []
-        at = ({sig[0]: (sig, r) for sig, r in zip(old.signatures(), old.records())}
-              if old else {})
-        found = [at.get(row[0]) for row in rows]
-        found = [f[1] if f and f[0] == row else None
-                 for f, row in zip(found, rows)]
-        todo = [i for i, f in enumerate(found) if f is None]
-        new = _Index()
-        new.logs = list(old.logs) if old else []
-        if len(todo) >= SEED_MIN:
-            blobs = _git_blobs()
-        if blobs:
-            shared, seeds, building = _seed(scan, todo, blobs, lock)
-            theirs = shared.records() if seeds else []
-            for i, j in seeds.items():
-                r = theirs[j]
-                found[i] = r if r[6] == _NO_LOG else (
-                    r[:6] + (r[6] + len(new.logs),) + r[7:])
-            new.logs += shared.logs if seeds else []
-        from hashlib import blake2b
-        for row, record in zip(rows, found):
-            if record is None:
-                name, errs, one = row[0], [], {}
-                path = os.path.join(research_dir, name)
-                try:
-                    text, raw, st = _read_source(path)
-                except FileNotFoundError:     # deleted since the scan
-                    continue
-                load_node_text(text, path, one, errs, repo)
-                node, meta = one.get(name[:-3]), b""
-                sha = blobs.get(name, "")
-                sha = sha if sha and st and _is_blob(raw, sha) else ""
-                # a version that may still change goes in under a signature
-                # no file has, so the next command reads it again
-                row = _signature(name, st) if st else (name, 0, 0, 0)
-                if node is not None:
-                    node.sig = row if st else None
-                    meta = _dumps(node.meta).encode()
-                    parsed[len(kept)] = node
-                    new.fresh[len(kept)] = (meta, node.body.encode("utf-8"))
-                    if sha:
-                        new.committed[len(kept)] = new.fresh[len(kept)]
-                    if len(parsed) % 256 == 0 and (building or lock):
-                        (building or lock).beat()
-                record = (0, 0, 0, 0, 0, 0, _NO_LOG,
-                          blake2b(meta, digest_size=16).digest(),
-                          node.kind[0] if node else "-",
-                          node.title if node else "", errs, sha)
-            kept.append(row)
-            records.append(record)
-        new.assemble(kept, records)
-    nodes = new.nodes(research_dir, repo, parsed)
+    nodes = index.nodes(research_dir, repo, parsed)
     loaded = clock()
 
     # Lint and the solver read frontmatter and never bodies, so when every
     # file's frontmatter is what it was, so is all that follows from it.
-    base = old if old and old.derived and old.content == new.content else None
-    errors = new.load_errors()
+    base = old if old and old.derived and old.content == index.content else None
+    errors = index.load_errors()
     if base and use_cache and _artifacts_as_cached(base, repo, not same):
         lint, watch = base.lint, base.watch
     else:
         if lock:
             lock.beat()
-        new.load(nodes.values(), "meta")
+        index.load(nodes.values(), "meta")
         lint = list(errors)
         lint_nodes(nodes, lint, repo)
         del lint[:len(errors)]
@@ -1781,33 +1792,33 @@ def _compile_cached(research_dir, repo, use_cache, started):
     linted = clock()
     if lock:
         lock.beat()
-    if not base and shared and shared.derived and shared.content == new.content:
+    if not base and shared and shared.derived and shared.content == index.content:
         base = shared
     if base and use_cache:
         solve = base.solve
         graph = _restore(base, nodes, errors, repo)
     else:
-        new.load(nodes.values(), "meta")
+        index.load(nodes.values(), "meta")
         graph = Graph(nodes, list(errors), repo)
         solve = graph.errors[len(errors):]
     solved = clock()
 
-    new.lint, new.watch, new.solve = lint, watch, solve
+    index.lint, index.watch, index.solve = lint, watch, solve
     # Someone else refreshing right now will leave as good a cache.
     if not (lock and lock.busy) and before != (lint, solve):
         try:
-            new.derive(graph, base if use_cache else None)
-            new.save(CACHE_DIR, 600)
-            if not same and kept == rows:
-                new.remember(scan)
-            if blobs and old is None and not (building and building.busy):
-                _publish(new, shared, building)
+            index.derive(graph, base if use_cache else None)
+            index.save(CACHE_DIR, 600)
+            if index.scan:
+                index.remember(index.scan)
+            if old is None and not (building and building.busy):
+                _publish(index, shared, building)
         except Exception as e:       # costs speed, nothing else
             TELEMETRY_EXTRA["cache_error"] = repr(e)[:200]
     for held in (building, lock):
         if held:
             held.release()
-    return _finish(graph, new, False, started, load=loaded - started,
+    return _finish(graph, index, False, started, load=loaded - started,
                    lint=linted - loaded, solve=solved - linted,
                    total=clock() - started)
 
