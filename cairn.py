@@ -524,6 +524,7 @@ class Node:
     # attribute that is not there yet, fetches it and stores it, after which
     # it is an ordinary attribute.
     _src = None
+    _graph = None        # a restored Graph, which derives the two lists below
     status = None
     reachable = False
 
@@ -535,15 +536,14 @@ class Node:
         self.id = meta.get("id")
         self.kind = kind
         self.title = meta.get("title") or "(untitled)"
-        self.status = None
-        self.status_reasons = []
-        self.blocked_on = []
+        self.status = None       # status_reasons, blocked_on: __getattr__
         self.reachable = False
         self.sig = None      # (name, mtime_ns, size, ino) of the file read
 
     def __getattr__(self, name):
         if name in ("status_reasons", "blocked_on"):
-            value = []
+            value = ([] if self._graph is None
+                     else self._graph._node_list(self.id, name))
         elif self._src is not None and name in ("meta", "body", "sig", "path",
                                                 "relpath"):
             value = self._src.fetch(self, name)
@@ -631,7 +631,7 @@ def _settled(mtime_ns, now_ns):
     """False while another write could still get this same mtime. Linux
     stamps files from a clock that ticks every 1-10 ms; a whole number of
     seconds means a filesystem that keeps nothing finer (FAT: two)."""
-    tick = 2_000_000_000 if mtime_ns % 1_000_000_000 == 0 else 20_000_000
+    tick = 2_000_000_000 if mtime_ns % 1_000_000_000 == 0 else 12_000_000
     return not 0 <= now_ns - mtime_ns < tick
 
 
