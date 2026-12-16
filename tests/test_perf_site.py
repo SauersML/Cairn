@@ -245,5 +245,19 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.project.build(self.cairn), self.serial)
 
 
+class PageTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_page_script(self):
+        r = subprocess.run(["node", str(ROOT / "tests" / "test_perf_site.js"),
+                            str(PROGRAM)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_generator_and_page_name_shards_alike(self):
+        cairn = load(Path(tempfile.gettempdir()))
+        self.assertEqual(cairn._shard_of("123456789", 2 ** 32), 0xCBF43926)
+        for count, shards in ((0, 1), (32, 1), (33, 2), (35_000, 2048)):
+            self.assertEqual(cairn.data_shards(count), (shards, max(1, shards // 16)))
+
+
 if __name__ == "__main__":
     unittest.main()
