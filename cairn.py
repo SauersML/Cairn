@@ -4471,7 +4471,7 @@ class _SiteBuild:
 
     def item(self, name, title, head, text, verbatim=False,
              before=None, after=None):
-        """(job item, its digests, characters it would take to render)"""
+        """(job item, its digests, the work it is, in characters to render)"""
         digests = [_digest(title + "\0" + head), _digest(text)]
         row = self.old["pages"].get(name)
         have, current = None, False
@@ -4481,7 +4481,7 @@ class _SiteBuild:
                 have = [row[P_SIZE], row[P_SIG]]
                 current = row[P_HEAD] == digests[0]
         return ([name, title, head, text, verbatim, have, current, before, after],
-                digests, 0 if have else len(text))
+                digests, len(text) // 3 if have else len(text))
 
     def shard_current(self, name, digest):
         """Is this data file already the one these inputs make?  Then keep it."""
@@ -4593,8 +4593,6 @@ def write_file_pages(build, web, ref, referenced):
               f"(cap {FILE_PAGE_CAP} or unreadable); those links fall back "
               f"to the source host")
     return written
-
-
 
 
 def data_shards(count):
