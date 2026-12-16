@@ -1215,16 +1215,19 @@ class Graph:
                                     for q in self.route_requires[rid])
                  for tgt, rids in self.routes_into.items()}
 
-        unary = {}      # claim -> premises that would each complete it alone
+        unary = {}      # claim -> premises it is equivalent to but for proved ones
 
         def live_unary(target, req):
-            # Established side conditions do not make an equivalence
-            # circular.  What matters is the route's unresolved dependency
-            # edge, not its historical list of already-proved prerequisites.
+            # Established side conditions do not make an equivalence circular,
+            # and neither does proving one of its two ends: `blocked_on` then
+            # omits that premise, so such a route counts for each of its own.
             if target not in unary:
-                blocked = [self.routes[rid].blocked_on for rid in self.routes_into[target]
-                           if rid not in self.invalidated]
-                unary[target] = {reqs[0] for reqs in blocked if len(reqs) == 1}
+                found = unary[target] = set()
+                for rid in self.routes_into[target]:
+                    if rid not in self.invalidated:
+                        blocked = self.routes[rid].blocked_on
+                        if len(blocked) < 2:
+                            found.update(blocked or self.route_requires[rid])
             return req in unary[target]
 
         # Depth-first with the path held explicitly: a chain of reductions is

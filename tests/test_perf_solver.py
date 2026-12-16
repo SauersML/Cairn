@@ -384,10 +384,52 @@ class CycleTests(unittest.TestCase):
                     self.assertTrue(any(
                         b in graph.route_requires[r] and r not in graph.invalidated
                         for r in graph.routes_into[a]))
-        self.assertGreater(found, 50)
+        self.assertGreater(found, 30)
         equal = build([claim("a1"), claim("b1"), route("r1", "a1", ["b1"]),
                        route("r2", "b1", ["a1"])])
         self.assertEqual(len(equal.errors), 1)
+
+    def test_an_equivalence_stays_one_when_its_ends_are_proved(self):
+        def rings(*more, side=()):
+            graph = build([claim(c) for c in ("left", "right", "side")] + [
+                route("forward", "left", ["right", *side]),
+                route("reverse", "right", ["left"]), *more])
+            return graph, [m for _, rule, m in graph.errors if rule == "cycle"]
+
+        both = route("lp", "left", []), route("rp", "right", [])
+        proved = route("sp", "side", [])
+        self.assertEqual([], rings()[1])                    # neither end proved
+        self.assertEqual([], rings(both[0])[1])             # one
+        self.assertEqual([], rings(*both)[1])               # both
+        graph, found = rings(*both, proved, side=["side"])
+        self.assertEqual([], graph.routes["forward"].blocked_on)
+        self.assertEqual([], found)
+        # an unproved side condition is not an equivalence, proved ends or not
+        for ends in ((), both):
+            graph, found = rings(*ends, side=["side"])
+            self.assertEqual("OPEN", graph.claims["side"].status)
+            self.assertEqual(1, len(found), found)
+            self.assertIn("left", found[0])
+            self.assertIn("right", found[0])
+
+    def test_equivalences_match_the_plain_rule(self):
+        reported = excused = 0
+        for seed in range(300):
+            graph = build(random_metas(random.Random(seed)))
+            live = [r for r in graph.routes if r not in graph.invalidated]
+
+            def alone(a, b):
+                return any(graph.route_target[r] == a and b in graph.route_requires[r]
+                           and all(q == b or q in graph.established
+                                   for q in graph.route_requires[r]) for r in live)
+            for _, rule, message in graph.errors:
+                ring = message.split(": ")[-1].split(" -> ")
+                if rule == "cycle" and len(ring) == 3:
+                    reported += 1
+                    self.assertFalse(alone(*ring[:2]) and alone(*ring[1:]), message)
+            excused += any(alone(a, b) and alone(b, a) for a in graph.claims
+                           for b in graph.claims if a < b)
+        self.assertGreater(min(reported, excused), 10)
 
     def test_rings_do_not_depend_on_the_hash_seed(self):
         code = ("import random, sys; sys.path.insert(0, 'tests'); import test_perf_solver as t\n"
