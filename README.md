@@ -159,15 +159,16 @@ missing cache only costs time.
 
 ## The CLI
 
-Read-only over canonical files and deliberately small — twelve commands:
+Read-only over canonical files and deliberately small — thirteen commands:
 
 | Command | What it does |
 |---|---|
 | `check` · `build` | compile + lint + duplicate detection; refresh `FRONTIER.md`. `--changed`: duplicates are errors for files changed vs HEAD · `--strict`: fail on warnings · `--json`: all findings and inactive lanes · `--all-hints`: name similar established claims for every new open claim, not just the first ten (slow) |
 | `preview` | derived-state delta of the working tree vs HEAD, *before* you commit |
+| `changed --since <commit>` | what happened between two commits, one line per claim: proved, proved false, new, other routes or reviews, status lost, other title, only text; each with old and new status, the route and its verdict (from `research-reviews/`), and the commit. `--to <commit>` (default `HEAD`) · a date in place of a commit · `<id>…` or `--named-in <file>`: only those claims, and new ones that name them · `--all`: the unchanged ones too · `--stale`: also the sentences in pages and notes that still call a claim open which was settled since. Reads git alone: no checkout, no fetch, nothing written in the project |
 | `status` | one screen: counts, goals, goal-cone frontier, active locks |
 | `frontier` | open holes **grouped by the goals they serve**, necessity first, with the path each hole unblocks. `--goal <id>`: one cone (works for any claim, not just goals) · `--flat`: ungrouped impact-ranked list · the first 20 holes of each list, `--limit N` for more, `--limit 0` for all |
-| `why <id>` | established → the derivation tree; open → the live decomposition tree, why it matters, and what's waiting on it |
+| `why <id>` | established → the derivation tree; open → the live decomposition tree, why it matters, and what's waiting on it · `--basis`: everything the claim rests on, down to the unproved ends, each claim once and before what uses it, with the verdict from `research-reviews/<route>.md` if there is one · `--at <commit>`: as committed there, read from git alone |
 | `context <id>` | bounded packet for one node: statement, derivation, routes in/out, reusable established claims, nearby failed space (`--budget` tokens) |
 | `search <q>…` · `relevant` | lexical search over the graph, each hit tagged with its **compiled status** (`--notes` to include notes/); pass several queries to sweep them in one pass; `--similar` ranks by similarity to an id or text |
 | `impact <id>` | full counterfactual delta if this claim were established: claims gained/retracted and routes closed/reactivated |
@@ -500,6 +501,14 @@ smoke test.)
   restricted YAML frontmatter, JSON out).
 
 ## Changes
+
+**2.16.0** — `why <id> --basis` prints everything a claim rests on in reading
+order: what is proved, by which route, with which review, and which ends are
+still unproved. `changed --since <commit>` says what was proved, added, refuted
+or lost since then, for the whole project or for the claims that a text names,
+and with `--stale` which sentences still call a settled claim open. Both read
+git alone (`why` with `--at <commit>`), so they also work in a clone without
+files, where the other commands now say what is missing instead of `0 claims`.
 
 **2.15.0** — a shallow clone says what it cannot check. An artifact pinned to a
 commit that the clone lacks still switches its route off, everywhere alike, but

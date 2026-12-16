@@ -7,6 +7,7 @@ import json
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -515,6 +516,255 @@ class RepositoryTests(unittest.TestCase):
             got = json.loads(ask(*options))
             self.assertEqual((48, 25, 23), (len(got["frontier"]), len(
                 got["goals"][0]["holes"]), len(got["elsewhere"])))
+
+    def test_a_graph_read_from_git_equals_a_checkout_of_that_commit(self):
+        rng, commits, want = random.Random(7), [], []
+        state = {"CAIRN_STATE": str(self.root / "state")}
+        self.git("init", "-q")
+        data = self.root / "data"
+        for turn in range(10):
+            if turn % 4 == 0:
+                for page in self.research.glob("*.md"):
+                    page.unlink()
+                claims = self.random_graph(rng)
+            else:
+                self.disturb(rng, claims)
+            data.mkdir(exist_ok=True)
+            (data / "keep").write_text("")          # git knows no empty folder
+            shutil.rmtree(self.root / ".cairn", ignore_errors=True)
+            for name in ("a", "b"):         # comes and goes; its readers stay the same
+                if rng.random() < 0.5:
+                    (data / name).write_text(str(turn))
+                elif (data / name).exists():
+                    (data / name).unlink()
+            pins = [f"{rng.choice(commits)}:data/{name}" for name in "ab"] if commits else []
+            for page in rng.sample(sorted(self.research.glob("*.md")), 3):
+                cited = rng.sample(["data/a", "data/b", "data", "no/such", *pins], 2)
+                text = page.read_text()
+                if "artifacts:" not in text and "\ntitle:" in text:
+                    page.write_text(text.replace("\ntitle:", "\nartifacts: ["
+                                                 + ", ".join(cited) + "]\ntitle:", 1))
+            if turn == 5:
+                (self.research / "broken.md").write_text("no frontmatter\n")
+            self.commit()
+            commits.append(self.git("rev-parse", "HEAD").strip())
+            with mock.patch.dict(os.environ, state):
+                cairn = load_cairn(self.root)
+                cairn.SEED_MIN = 1          # leave parses for the other clone
+                graph, _ = cairn.compile_graph(use_cache=False)
+            want.append((self.derived(graph), {n.id: n.title for n in graph.nodes.values()}))
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(os.path.realpath(tmp)) / "copy"
+            self.git("clone", "-q", "--no-checkout", "file://" + str(self.root), str(copy))
+            self.assertEqual([".git"], os.listdir(copy))
+            for others in (self.root / "state", copy / "nobody"):
+                with mock.patch.dict(os.environ, {"CAIRN_STATE": str(others)}):
+                    cairn, shared = load_cairn(copy), 0
+                    for i in range(len(commits)):
+                        j = rng.randrange(len(commits))
+                        got = cairn.committed_graphs(commits[i], commits[j])
+                        for k, (graph, tree) in zip((i, j), got):
+                            self.assertEqual(want[k], (self.derived(graph), {
+                                n.id: n.title for n in graph.nodes.values()}))
+                            self.assertIn("research", tree)
+                            shared += any(n._src for n in graph.nodes.values())
+                    self.assertEqual(others.name == "state", shared > 0)
+            self.assertEqual([".git"], os.listdir(copy))        # it only reads
+
+    def test_changed_names_what_is_proved_new_and_lost(self):
+        reviews = self.root / "research-reviews"
+        reviews.mkdir()
+        self.claim("goal", "root: true\n", "the goal")
+        self.route("goal-proof", "goal", "left", "right")
+        for nid in ("left", "right", "shaky", "above", "quiet", "spare", "wrong", "leaves"):
+            self.claim(nid, title=f"about {nid}")
+        for nid in ("left", "shaky", "quiet"):
+            self.route(f"{nid}-proof", nid)
+        self.route("above-proof", "above", "shaky")
+        (reviews / "left-proof.md").write_text("VERDICT: correct\nREVIEWER: r1\n")
+        self.git("init", "-q")
+        self.commit()
+        old = self.git("rev-parse", "HEAD").strip()
+        self.git("tag", "before")
+        self.commit("nothing")
+        self.route("right-proof", "right")
+        (reviews / "right-proof.md").write_text(
+            "VERDICT: correct\nREVIEWER: r2\nPROVER: p\n\nVERDICT: not this one\n")
+        self.commit()
+        first = self.git("log", "-1", "--format=%h").strip()
+        self.claim("hole", "distinct_from:\n  right: it is weaker\n", "a new hole")
+        self.route("shaky-proof", "shaky", "hole")
+        self.claim("quiet", title="about quiet", body="other words")
+        self.claim("spare", title="a better title")
+        self.claim("wrong", "refuted_by: [counterexample]\n", "about wrong")
+        self.claim("counterexample", title="it fails")
+        self.route("counterexample-proof", "counterexample")
+        (self.research / "leaves.md").unlink()
+        (reviews / "left-proof-2.md").write_text("VERDICT: gap\nREVIEWER: r3\n")
+        self.commit()
+        last = self.git("log", "-1", "--format=%h").strip()
+
+        def ask(*argv, stdin=""):
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, {"CAIRN_STATE": str(self.root / "state")}), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                    mock.patch.object(sys, "stdin", io.StringIO(stdin)):
+                cairn = load_cairn(self.root)
+                args = cairn._plain_args(["changed", *argv]) or cairn._full_args(
+                    ["changed", *argv])
+                cairn.cmd_changed(args)
+            return out.getvalue()
+        said = ask("--since", old)
+        for block in (
+                "PROVED (3)\n"
+                f"  counterexample | it fails | new -> established | by counterexample-proof: "
+                f"no review | {last}\n"
+                "  goal | the goal | open -> established | by goal-proof: no review; once "
+                "these were proved: right | -\n"
+                f"  right | about right | open -> established | by right-proof: correct, "
+                f"reader r2, prover p | {first}\n",
+                "PROVED FALSE (1)\n  wrong | about wrong | open -> refuted | proved false by "
+                f"established claim counterexample | {last}\n",
+                f"NEW, NOT PROVED (1)\n  hole | a new hole | new -> open | - | {last}\n",
+                "SAME STATUS, OTHER ROUTES OR REVIEWS (1)\n  left | about left | established | "
+                "by left-proof: correct, reader r1; gap, reader r3; route left-proof has "
+                f"another review | {last}\n",
+                "LOST THEIR STATUS (2)\n  above | about above | established -> open | "
+                "above-proof needs shaky | -\n"
+                "  shaky | about shaky | established -> open | shaky-proof needs hole | "
+                f"{last}\n",
+                f"PAGE GONE (1)\n  leaves | about leaves | open -> gone | - | {last}\n",
+                f"OTHER TITLE (1)\n  spare | about spare -> a better title | {last}\n",
+                "ONLY TEXT (1)\n  quiet\n",
+                "all claims: established 4 -> 5, open 5 -> 4, refuted 0 -> 1\n",
+                "2 commit(s) with pages\n"):
+            self.assertIn(block, said)
+        self.assertEqual(said, ask("--since", "before", "--to", "HEAD"))
+        self.assertIn("no claim changed\n", ask("--since", "HEAD"))
+        self.assertIn("  ... and 2 more (`--limit 0` lists all)\n",
+                      ask("--since", old, "--limit", "1"))
+
+        # for some claims only, given by name, by a route, or by a text
+        said = ask("--since", old, "right-proof", "quiet")
+        self.assertIn("looking at 2 claim(s)", said)
+        self.assertIn("PROVED (1)\n  right |", said)
+        self.assertIn(f"  hole | a new hole | new -> open | names right | {last}\n", said)
+        for other in ("goal |", "wrong |", "LOST"):
+            self.assertNotIn(other, said)
+        text = "See `right`, research/quiet.md and no-such-claim.\n"
+        self.assertEqual(said, ask("--since", old, "--named-in", "-", stdin=text))
+        self.assertIn("nothing changed for them", ask("--since", first, "goal"))
+        said = ask("--since", first, "right", "--all")
+        self.assertIn("UNCHANGED (1)\n  right | about right | established | by right-proof: "
+                      "correct, reader r2, prover p | -\n", said)
+
+        # sentences that were true once
+        notes = self.root / "notes"
+        notes.mkdir()
+        (notes / "map.md").write_text(
+            "The case `left-hand` is an open subset.  `right` is new and `about-right` is open.\n")
+        self.claim("about-right", title="with a hyphen")
+        self.claim("still-open", title="nobody knows")
+        self.commit()
+        self.route("about-right-proof", "about-right")
+        self.claim("tail", body="This needs still-open, which is open. See also\n"
+                                "about-right (open).\n\n- `about-right` is an open set\n"
+                                "- not\nyet proved: about-right\n- about-right is proved")
+        self.commit()
+        said = ask("--since", "HEAD~1", "--stale")
+        self.assertIn("STILL CALLED OPEN (3)\n"
+                      "  about-right | established | research/tail.md | ", said)
+        self.assertEqual(2, said.count("| established | research/tail.md | "))
+        self.assertEqual(1, said.count("| established | notes/map.md | "))
+        self.assertNotIn("still-open |", said)
+        self.assertNotIn("STILL", ask("--since", "HEAD~1"))
+        self.assertIn("no page calls one of them open", ask("--since", "HEAD", "--stale"))
+        self.assertIn("STILL CALLED OPEN (3)", ask("--since", "HEAD", "--stale", "--all"))
+        self.git("reset", "-q", "--hard", "HEAD~2")
+
+        got = json.loads(ask("--since", old, "--json"))
+        rows = {row["id"]: row for row in got["changes"]}
+        self.assertEqual("text", rows["quiet"]["change"])
+        self.assertEqual("about spare", rows["spare"]["old_title"])
+        self.assertEqual(["open"], [r["now"] for r in rows["shaky"]["routes"]])
+        self.assertEqual([4, 5], got["totals"]["established"])
+        day = self.git("log", "-1", "--format=%cs", old).strip()
+        with self.assertRaisesRegex(SystemExit, "no commit before"):
+            ask("--since", "1999-01-01")
+        with self.assertRaisesRegex(SystemExit, "no commit 'nonsense'"):
+            ask("--since", "nonsense")
+        self.assertIn("no claim changed", ask("--since", f"{int(day[:4]) + 1}-01-01"))
+
+    def test_the_basis_of_a_claim_reads_from_the_ground_up(self):
+        self.claim("goal", "root: true\n", "the goal")
+        self.route("goal-proof", "goal", "left", "right")
+        self.route("goal-other", "goal", "hole")
+        for nid in ("left", "right", "ground", "hole", "apart", "circle"):
+            self.claim(nid, title=f"about {nid}")
+        self.route("left-proof", "left", "ground")
+        self.route("right-proof", "right", "ground", "circle")
+        self.route("circle-proof", "circle", "right")
+        self.route("ground-proof", "ground")
+        self.route("apart-proof", "apart")
+        reviews = self.root / "research-reviews"
+        reviews.mkdir()
+        (reviews / "ground-proof.md").write_text("VERDICT: correct\nREVIEWER: somebody\n")
+        cairn = load_cairn(self.root)
+
+        def ask(*options):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                cairn.cmd_why(cairn._plain_args(["why", *options]))
+            return out.getvalue()
+        got = json.loads(ask("goal", "--basis", "--json"))
+        order = [row["id"] for row in got["basis"]]
+        self.assertEqual({"goal", "left", "right", "ground", "hole", "circle"}, set(order))
+        self.assertEqual("goal", order[-1])
+        at = {nid: i for i, nid in enumerate(order)}
+        for row in got["basis"]:        # premises first, but for the circle
+            for q in (q for r in row["routes"] for q in r["requires"]):
+                self.assertTrue(at[q] < at[row["id"]] or {q, row["id"]} == {"right", "circle"})
+        self.assertEqual(["hole"], got["unproved_ends"])
+        self.assertEqual("correct, reader somebody",
+                         got["basis"][at["ground"]]["routes"][0]["review"])
+        said = ask("goal", "--basis")
+        self.assertTrue(said.startswith("goal [OPEN] — the goal\nrests on 5 claim(s): "
+                                        "2 established, 3 open\n"), said)
+        self.assertIn("unproved ends (1): hole\n", said)
+        self.assertIn("ground [✓] about ground\n      ground-proof: direct proof · "
+                      "review: correct, reader somebody\n", said)
+        ground = re.search(r"^ *(\d+)\. ground ", said, re.M)[1]
+        self.assertIn(f"left-proof: needs {ground} · review: none\n", said)
+        self.assertIn("rests on 1 claim(s): 1 established\n", ask("left", "--basis"))
+        with self.assertRaises(SystemExit):
+            ask("left-proof", "--basis")
+
+        # the same from git, where no file is checked out
+        plain = {nid: ask(nid) for nid in ("goal", "left", "hole", "left-proof")}
+        self.git("init", "-q")
+        self.commit()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+                os.environ, {"XDG_STATE_HOME": str(self.root / "state")}):
+            os.environ.pop("CAIRN_STATE", None)
+            copy = Path(os.path.realpath(tmp)) / "copy"
+            self.git("clone", "-q", "--no-checkout", "file://" + str(self.root), str(copy))
+            cairn = load_cairn(copy)
+            self.assertEqual(said, ask("goal", "--basis", "--at", "HEAD"))
+            for nid, text in plain.items():
+                self.assertEqual(text, ask(nid, "--at", "HEAD"))
+            env = dict(os.environ, CAIRN_ROOT=str(copy))
+            for argv, code, text in ((["status"], 1, "no files are checked out"),
+                                     (["why", "goal"], 1, "no files are checked out"),
+                                     (["why", "goal", "--at", "HEAD"], 0, ""),
+                                     (["changed", "--since", "HEAD"], 0, "")):
+                r = subprocess.run([sys.executable, "-S", str(CAIRN), *argv], env=env,
+                                   capture_output=True, text=True)
+                self.assertEqual(code, r.returncode, r.stderr)
+                self.assertIn(text, r.stderr)
+            r = subprocess.run([sys.executable, "-S", str(CAIRN), "status", "--json"], env=env,
+                               capture_output=True, text=True)
+            self.assertIn("no files are checked out", json.loads(r.stdout)["error"])
+            self.assertEqual([".git"], os.listdir(copy))        # it only reads
 
     def test_check_says_what_an_error_in_a_route_file_costs(self):
         self.claim("goal", "root: true\n")

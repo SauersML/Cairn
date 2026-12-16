@@ -252,8 +252,10 @@ def shared_dir():
             if r.returncode == 0 and r.stdout.strip():
                 key = r.stdout.split()[-1][:12]
         try:
-            os.makedirs(CACHE_DIR, exist_ok=True)
-            _lock_publish(stamp, key + "\n")
+            # (a clone without files is only read: no folder is made there)
+            if os.path.isdir(CACHE_DIR) or os.path.isdir(RESEARCH_DIR):
+                os.makedirs(CACHE_DIR, exist_ok=True)
+                _lock_publish(stamp, key + "\n")
         except OSError:
             pass
     if not key:
@@ -295,7 +297,7 @@ NON_NODE_FILES = {"README.md", "FRONTIER.md"}
 KINDS = ("claim", "route")
 CACHE_FORMAT = 3
 
-__version__ = "2.15.0"
+__version__ = "2.16.0"
 
 EXIT_OK, EXIT_DUP, EXIT_LEASE, EXIT_INVALID, EXIT_USAGE = 0, 2, 3, 4, 64
 
@@ -4065,6 +4067,98 @@ def derivation_lines(graph, cid, depth=0, seen=None):
             seen.add(cid)
             stack.extend((q, depth + 1) for q in reversed(reqs))
     return out
+
+
+def basis(graph, cid):
+    """What `cid` rests on, down to the ends, each claim once and before what
+    uses it, `cid` itself last: [(claim, [routes])]. A proved claim rests on the
+    route that proves it, an open one on every live route into it."""
+    def routes(c):
+        if c in graph.refuted:
+            return []
+        if c in graph.established:
+            return [graph.provenance[c]] if graph.provenance.get(c) else []
+        return [r for r in graph.routes_into.get(c, ()) if r not in graph.invalidated]
+
+    def visit(c):
+        used = routes(c)
+        return c, used, iter([q for r in used for q in graph.route_requires[r]])
+    out, seen, stack = [], {cid}, [visit(cid)]
+    while stack:                # no recursion: a chain can be thousands long
+        c, used, premises = stack[-1]
+        for q in premises:
+            if q not in seen:   # routes of open claims may run in a circle
+                seen.add(q)
+                stack.append(visit(q))
+                break
+        else:
+            stack.pop()
+            out.append((c, used))
+    return out
+
+
+REVIEWS = "research-reviews/"
+REVIEWS_DIR = os.path.join(REPO, "research-reviews")
+
+
+def review_of(rid):
+    """What the top of research-reviews/<route>.md says (see _verdict), or None
+    without such a file."""
+    try:
+        with open(os.path.join(REVIEWS_DIR, f"{rid}.md"), encoding="utf-8") as f:
+            return _verdict(f.read(4000))
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def basis_view(graph, cid, tree=None):
+    """(lines, JSON rows, unproved ends) of `why CID --basis`; the reviews come
+    from the working tree, or from the commit whose files `tree` lists."""
+    items = basis(graph, cid)
+    review = review_of
+    if tree is not None:
+        files = _reviews_in(tree, graph)
+        texts = _texts(tree[path] for _, used in items for rid in used
+                       for path in files.get(rid, ()))
+
+        def review(rid):
+            return "; ".join(_verdict(texts[tree[path]]) for path in files.get(rid, ())
+                             if tree[path] in texts) or None
+    number = {c: i for i, (c, _) in enumerate(items, 1)}
+    rows, L = [], []
+    reviewed = os.path.isdir(REVIEWS_DIR) if tree is None else REVIEWS[:-1] in tree
+    ends = [c for c, used in items if not used and c not in graph.established]
+    counts = {}
+    for c, _ in items[:-1]:
+        status = status_of(graph, graph.claims[c]).lower()
+        counts[status] = counts.get(status, 0) + 1
+    L.append(f"rests on {len(items) - 1} claim(s)" + (": " + ", ".join(
+        f"{n} {status}" for status, n in sorted(counts.items())) if counts else ""))
+    if ends:
+        L.append(f"unproved ends ({len(ends)}): " + ", ".join(ends))
+    unread = 0
+    for c, used in items:
+        claim, routes = graph.claims[c], []
+        L.append(f"{number[c]:>4}. {c} [{mark_of(graph, claim)}] {claim.title}")
+        for rid in used:
+            requires = graph.route_requires[rid]
+            line = f"      {rid}: " + ("needs " + ", ".join(
+                str(number[q]) for q in requires) if requires else "direct proof")
+            routes.append({"id": rid, "requires": list(requires)})
+            if reviewed:
+                verdict = routes[-1]["review"] = review(rid)
+                unread += verdict is None
+                line += f" · review: {verdict or 'none'}"
+            L.append(line)
+        if not used:
+            L.append("      " + ("assumed" if c in graph.established else
+                                 "proved false" if c in graph.refuted else
+                                 "unproved end: no live route into it"))
+        rows.append({"id": c, "node_status": claim.status, "title": claim.title,
+                     "routes": routes})
+    if unread:
+        L.insert(1, f"routes without a review: {unread}")
+    return L, rows, ends
 
 
 def _goal_tree(graph, gid):
@@ -8696,6 +8790,481 @@ def cmd_preview(args):
                 EXIT_INVALID if errs else (EXIT_DUP if dups else EXIT_OK))
 
 
+# ---------------------------------------------------------------------------
+# What changed between two commits (`cairn changed`). Everything comes from git
+# objects: no checkout, no fetch, and nothing is written, so it also works in
+# a clone that has no files at all.
+# ---------------------------------------------------------------------------
+
+def _commit(name, within=None):
+    """The full name of the commit called `name`. A date stands for the last
+    commit before it among the ancestors of `within`."""
+    if not name.startswith("-"):
+        r = _git("rev-parse", "-q", "--verify", name + "^{commit}")
+        if r.returncode == 0:
+            return r.stdout.strip()
+    hint = (" (this clone is shallow: it has only the latest part of the history)"
+            if _is_shallow(REPO) else "")
+    if within and re.match(r"\d{4}-\d\d-\d\d", name):
+        # a day without a time would mean that day at the present time
+        when = name if ":" in name else name[:10] + " 00:00"
+        found = _git("rev-list", "-1", f"--before={when}", within).stdout.strip()
+        if found:
+            return found
+        raise SystemExit(f"no commit before {when} here{hint}")
+    raise SystemExit(f"no commit {name!r} here{hint}")
+
+
+def _tree(rev):
+    """{path: blob} of all files committed at `rev`; "" for a folder."""
+    r = subprocess.run([_git_program(), "-C", REPO, "ls-tree", "-r", "-t", "-z",
+                        "--full-tree", rev], stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL, close_fds=False, env=_git_env())
+    if r.returncode != 0:
+        raise SystemExit(f"git cannot list the files of commit {rev[:9]} here")
+    tree = {}
+    for entry in r.stdout.split(b"\0")[:-1]:
+        head, _, path = entry.partition(b"\t")
+        mode, kind, name = head.split()
+        # (what git has of a link is its target's name, not a page)
+        # (two commits have nearly all paths and blobs in common: keep them once)
+        tree[sys.intern(os.fsdecode(path))] = sys.intern(
+            name.decode() if kind == b"blob" and mode != b"120000" else "")
+    return tree
+
+
+def _shared_parses(wanted):
+    """{(id, blob): Node} for those of `wanted` that a clone of this project
+    has parsed already; None where the file turned out to be no valid page."""
+    directory = _shared_graph_dir()
+    index = _open_index(directory) if directory else None
+    if index is None:
+        return {}
+    index.research_dir, index.repo, found = RESEARCH_DIR, REPO, {}
+    for row, (name, blob) in enumerate(zip(index.names, index.shas())):
+        if (name[:-3], blob) not in wanted:
+            continue
+        node = None
+        if index.kinds[row] != "-":
+            node = Node.__new__(Node)
+            node._src, node._row = index, row
+            node.id, node.kind = name[:-3], _KINDS[index.kinds[row]]
+            node.title = index.titles[row]
+        found[name[:-3], blob] = node
+    index.load([node for node in found.values() if node], "meta")
+    return found
+
+
+def _tree_errors(nodes, tree):
+    """What `check` would say about artifacts in a checkout of `tree`."""
+    citing = [node for node in nodes.values() if "artifacts" in node.meta]
+    absent = {p for node in citing for p in node.get_list("artifacts")
+              if isinstance(p, str) and os.path.normpath(p) not in tree}
+    pins = {}
+    for p in absent:
+        rev, _, path = p.partition(":")
+        if rev and path and not path.startswith("//") and not rev.startswith("-"):
+            pins.setdefault(rev, {})[path] = p
+    for rev, cited in pins.items():
+        # by name and not by content, which a partial clone may lack
+        r = _git("ls-tree", "-z", "--full-tree", "--name-only", rev, "--", *cited)
+        absent.difference_update(cited[path] for path in r.stdout.split("\0")
+                                 if path in cited)
+        if r.returncode != 0 and _is_shallow(REPO):
+            _LACKING.add(rev)
+    return [e for node in citing for e in _artifact_errors(node, absent)]
+
+
+def committed_graphs(*revs):
+    """[(graph, {path: blob})] as committed at each of `revs`. The nodes have
+    no body: a command that wants one reads it from git."""
+    trees = [_tree(rev) for rev in revs]
+    pages = [{nid: blob for nid, blob in zip(map(_node_file, tree), tree.values())
+              if nid and blob} for tree in trees]
+    parsed = _shared_parses({pair for page in pages for pair in page.items()})
+    out = []
+    for rev, tree, page in zip(revs, trees, pages):
+        rest = [pair for pair in page.items() if pair not in parsed]
+        for at in range(0, len(rest), 1000):     # a part at a time, for memory
+            part = dict(rest[at:at + 1000])
+            try:
+                read = _parse_blobs(part)
+            except RuntimeError:
+                raise SystemExit(
+                    f"this clone lacks pages of commit {rev[:9]}, and `changed` does "
+                    f"not fetch; `git diff --shortstat {revs[0][:9]} {revs[-1][:9]} -- "
+                    "research` fetches those that differ, all at once") from None
+            for pair in part.items():
+                node = parsed[pair] = read.get(pair[0])
+                if node:
+                    del node.body
+        nodes = {pair[0]: _unsolved(parsed[pair]) for pair in page.items()
+                 if parsed[pair]}               # in the order of the files
+        out.append((Graph(nodes, _tree_errors(nodes, tree), REPO), tree))
+    return out
+
+
+def _reviews_in(tree, graph):
+    """{page: [review file, ...]}: research-reviews/<page>.md, and further
+    ones as <page>-2.md, <page>-second.md or <page>-ref-2.md."""
+    found = {}
+    for path in tree:
+        if path.startswith(REVIEWS) and path.endswith(".md"):
+            page = path[len(REVIEWS):-3]
+            if page not in graph.nodes:
+                page = re.sub(r"(-ref)?-(\d+|second|third|fourth)$", "", page)
+            found.setdefault(page, []).append(path)
+    for paths in found.values():
+        paths.sort(key=lambda path: (len(path), path))      # the first review first
+    return found
+
+
+def _verdict(text):
+    """The lines VERDICT, REVIEWER and PROVER at the top of a review, as one."""
+    said = {}
+    for key, value in re.findall(r"^(VERDICT|REVIEWER|PROVER):[ \t]*(\S.*)$",
+                                 text[:4000], re.M):
+        said.setdefault(key, value.strip()[:60])
+    return ", ".join([said.get("VERDICT", "no verdict in its review")]
+                     + [f"{word} {said[key]}" for key, word in
+                        (("REVIEWER", "reader"), ("PROVER", "prover")) if key in said])
+
+
+def _texts(blobs):
+    """{blob: text} of files git has."""
+    blobs = [blob for blob in dict.fromkeys(blobs) if blob]
+    return {blob: data.decode("utf-8", "replace")
+            for blob, data in _cat_file_batch(blobs, blobs)}
+
+
+_ID_IN_TEXT = re.compile(r"(?<![A-Za-z0-9])[a-z0-9][a-z0-9-]{1,63}")
+
+
+def changes(before, after, only=None):
+    """[row] for each claim that differs between two results of
+    committed_graphs(): a dict with id, title, was and now (statuses; None: no
+    such claim), change (see CHANGES), why, files (what differs, the cause
+    first). `only`: just these claims, and new ones that name one of them."""
+    (old, old_tree), (new, new_tree) = before, after
+    reviews = [_reviews_in(tree, graph) for graph, tree in (before, after)]
+
+    def differs(path):
+        return old_tree.get(path) != new_tree.get(path)
+
+    def page(nid):
+        return f"research/{nid}.md"
+
+    def review_files(side, *pages):
+        return [path for p in pages for path in reviews[side].get(p, ())]
+
+    named = {}
+    if only is not None:
+        fresh = [c for c in new.claims if c not in old.claims and c not in only]
+        pages = {c: [c, *new.routes_into.get(c, ())] for c in fresh}
+        texts = _texts(new_tree[page(p)] for ps in pages.values() for p in ps)
+        for c, ps in pages.items():
+            said = {word.rstrip("-") for p in ps for word in
+                    _ID_IN_TEXT.findall(texts.get(new_tree[page(p)], ""))}
+            if not only.isdisjoint(said):
+                named[c] = sorted(only & said)
+
+    rows = []
+    for cid in sorted(old.claims.keys() | new.claims.keys()):
+        if only is not None and cid not in only and cid not in named:
+            continue
+        a, b = old.claims.get(cid), new.claims.get(cid)
+        was, now = a and status_of(old, a), b and status_of(new, b)
+        proof = new.provenance.get(cid) if now == "ESTABLISHED" else None
+        files, routes = [], []
+        mine, theirs = new.routes_into.get(cid, ()), old.routes_into.get(cid, ())
+        for rid in sorted({*mine, *theirs}, key=lambda r: (r != proof, r)):
+            r, s = new.routes.get(rid), old.routes.get(rid)
+            here = [path for path in dict.fromkeys(
+                [page(rid), *review_files(0, rid), *review_files(1, rid)])
+                if differs(path)]
+            said = [status_of(g, n).lower() if n and rid in listed else None
+                    for g, n, listed in ((old, s, theirs), (new, r, mine))]
+            if not here and said[0] == said[1]:
+                continue
+            files += here
+            routes.append({"id": rid, "was": said[0], "now": said[1],
+                           "reviewed": any(path.startswith(REVIEWS) for path in here),
+                           "needs": list(r.blocked_on) if r and said[1] == "open" else []})
+        own = [path for path in dict.fromkeys(
+            [page(cid), *review_files(0, cid), *review_files(1, cid)]) if differs(path)]
+        files += own
+        row = {"id": cid, "title": (b or a).title, "was": was, "now": now,
+               "change": None, "proof": proof, "routes": routes, "files": files,
+               "reviews": [new_tree[p] for p in
+                           review_files(1, *([proof] if proof else []), cid)]}
+        if a and b and a.title != b.title:
+            row["old_title"] = a.title
+        if cid in named:
+            row["names"] = named[cid]
+        if was != now:
+            row["change"] = ("lost" if was in ("ESTABLISHED", "REFUTED") else
+                             "gone" if now is None else
+                             "other" if was == NOT_CHECKABLE else
+                             "proved" if now == "ESTABLISHED" else
+                             "refuted" if now == "REFUTED" else
+                             "new" if was is None else "other")
+            row["why"] = _why_moved(old, new, cid, was, now, proof)
+            if a and b:     # not some other edit: the page that did it, if one did
+                lead = proof or old.provenance.get(cid) or cid
+                row["files"] = [page(lead)] if differs(page(lead)) else []
+                if lead not in (proof, cid):
+                    row["old_proof"] = lead
+        elif routes or any(path.startswith(REVIEWS) for path in own):
+            row["change"] = "routes"
+        elif "old_title" in row:
+            row["change"] = "title"
+        elif own:
+            row["change"] = "text"
+        rows.append(row)
+    return rows
+
+
+def _why_moved(old, new, cid, was, now, proof):
+    """What the files of the claim itself do not say about its new status."""
+    if was == "ESTABLISHED" and now != "ESTABLISHED":
+        rid = old.provenance.get(cid)
+        route = new.routes.get(rid)
+        if now == "REFUTED":
+            return new.claims[cid].status_reasons[0]
+        if now is None:
+            return "the page is gone"
+        if route is None:
+            return f"its proof {rid} is gone"
+        if new.route_target.get(rid) != cid:
+            return f"its proof {rid} now leads to {new.route_target.get(rid)}"
+        if route.status == "INVALIDATED":
+            return f"{rid}: {'; '.join(route.status_reasons)[:200]}"
+        return f"{rid} needs " + ", ".join(route.blocked_on[:4])
+    if was == "REFUTED" and now != "REFUTED":
+        return "before: " + "; ".join(old.claims[cid].status_reasons)[:200]
+    if now == "REFUTED":
+        return "; ".join(new.claims[cid].status_reasons)[:200]
+    gained = [q for q in new.route_requires[proof] if q not in old.established
+              ] if proof in old.routes else []      # what the route had to wait for
+    return "once these were proved: " + ", ".join(gained[:4]) if gained else ""
+
+
+# "open" is also a word of topology, so it counts only as something said of a claim.
+_CALLED_OPEN = re.compile(
+    r"\b(?:is|are|was|stays?|remains?|still|left|currently|status:?)\s+(?:\w+\s+)?open\b"
+    r"(?!\s+(?:and\s+\w+\s+)?(?:sub)?(?:sets?|groups?|covers?|balls?|maps?|manifolds?|"
+    r"neighbou?rhoods?|intervals?|dense|in\b))"
+    r"|[(\[|]\s*open\s*[)\]|]|\bunprove[dn]\b|\bunsettled\b"
+    r"|\bnot\s+(?:yet\s+)?(?:been\s+)?(?:proved|proven|settled|decided)\b", re.I)
+# each match of it contains one of these, and to find them is quick
+_OPEN_WORDS = (b"open", b"unprove", b"unsettled", b"not yet", b"not been", b"not proved",
+               b"not proven", b"not settled", b"not decided")
+_SENTENCE_ENDS = re.compile(r"(?<=[.;!?])\s+|\n\s*\n|\n(?=\s*(?:[-*+|#]|\d+\.)\s)")
+
+
+def stale_quotes(graph, tree):
+    """[(claim, path, sentence)] for each sentence in a committed page or note
+    that names a settled claim and calls it open: the claim named last before
+    those words, or first after them."""
+    paths = [path for path, blob in tree.items() if blob and path.endswith(".md")
+             and (path.startswith(("research/", "notes/")) or "/" not in path)
+             and os.path.basename(path) not in NON_NODE_FILES - {"README.md"}]
+    found = []
+    for at in range(0, len(paths), 1000):        # a part at a time, for memory
+        part = paths[at:at + 1000]
+        for path, data in _cat_file_batch([tree[path] for path in part], part):
+            if len(data) > 1 << 18:              # a transcript or a log, not a page
+                continue
+            # a line may break between two words; the length stays the same
+            small, spots, end = data.lower().replace(b"\n", b" "), [], 0
+            for word in _OPEN_WORDS:
+                i = small.find(word)
+                while i >= 0:
+                    spots.append(i)
+                    i = small.find(word, i + 1)
+            for i in sorted(spots):
+                if i < end:                      # in the paragraph just looked at
+                    continue
+                start, end = data.rfind(b"\n\n", 0, i) + 1, data.find(b"\n\n", i)
+                end = end if end >= 0 else len(data)
+                found += [(nid, path, said) for nid, said in _called_open(
+                    graph, data[start:end].decode("utf-8", "replace"))]
+
+    def place(quote):           # pages, then notes, then the files of some work
+        path = quote[1]
+        return path.count("/") > 1, not path.startswith("research/"), quote[0], path
+    return sorted(found, key=place)
+
+
+def _called_open(graph, paragraph):
+    """(claim, sentence) for the sentences of `paragraph` that stale_quotes() is after."""
+    for sentence in _SENTENCE_ENDS.split(paragraph) if "-" in paragraph else ():
+        said = _CALLED_OPEN.search(sentence)
+        if not said:
+            continue
+        names = [(m.start(), m[0].rstrip("-")) for m in _ID_IN_TEXT.finditer(sentence)]
+        names = [(i, nid) for i, nid in names if nid in graph.claims and "-" in nid]
+        near = ([nid for i, nid in names if i < said.start()][-1:]
+                or [nid for i, nid in names if i >= said.start()][:1])
+        if near and graph.claims[near[0]].status in ("ESTABLISHED", "REFUTED"):
+            yield near[0], " ".join(sentence.split())
+
+
+CHANGES = (("proved", "PROVED"), ("refuted", "PROVED FALSE"), ("new", "NEW, NOT PROVED"),
+           ("routes", "SAME STATUS, OTHER ROUTES OR REVIEWS"), ("other", "OTHER"),
+           ("lost", "LOST THEIR STATUS"), ("gone", "PAGE GONE"))
+
+
+def cmd_changed(args):
+    # git fetches a missing object of a partial clone by itself, one at a time
+    os.environ["GIT_NO_LAZY_FETCH"] = "1"
+    to = _commit(args.to)
+    since = _commit(args.since, to)
+    log = subprocess.Popen(          # runs while the graphs compile
+        [_git_program(), "-C", REPO, "log", "--first-parent", "-m", "--no-renames",
+         "--format=%x01%h", "--name-only", f"{since}..{to}", "--", "research",
+         REVIEWS],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=False,
+        env=_git_env())
+    before, after = committed_graphs(since, to)
+    (old, _), (new, tree) = before, after
+    wanted, source = list(args.ids or ()), getattr(args, "named_in", None)
+    for nid in wanted:
+        if nid not in new.nodes and nid not in old.nodes:
+            unknown_node(new, nid)
+    if source:
+        try:
+            if source == "-":
+                text = sys.stdin.read()
+            else:
+                with open(source, encoding="utf-8") as f:
+                    text = f.read()
+        except OSError:                # not on disk: as committed, then
+            blob = tree.get(os.path.normpath(source))
+            if not blob:
+                raise SystemExit(f"no file {source} here or in commit {to[:9]}")
+            text = _texts([blob])[blob]
+        said = {word.rstrip("-") for word in _ID_IN_TEXT.findall(text)}
+        wanted += [nid for nid in said if nid in new.nodes or nid in old.nodes]
+    only = None
+    if args.ids or source:
+        only = {g.route_target.get(nid, nid) for nid in wanted
+                for g in (new, old) if nid in g.nodes}
+        only = {nid for nid in only if nid in new.claims or nid in old.claims}
+    rows = changes(before, after, only)
+
+    commits, last, count = "", {}, 0
+    for line in os.fsdecode(log.communicate()[0]).splitlines():
+        if line.startswith("\x01"):
+            commits, count = line[1:], count + 1
+        elif line:
+            last.setdefault(line, commits)
+    routes = {r["id"] for row in rows for r in row["routes"]}
+    reviews = _reviews_in(tree, new)
+    verdicts = {blob: _verdict(text) for blob, text in _texts(
+        [blob for row in rows for blob in row["reviews"]]
+        + [tree[path] for rid in routes for path in reviews.get(rid, ())]).items()}
+
+    def read(blobs):
+        said = [verdicts[blob] for blob in blobs if blob in verdicts]
+        return "; ".join(said[:3]) + (f"; {len(said) - 3} more" if len(said) > 3 else "")
+
+    limit = args.limit if args.limit > 0 and not getattr(args, "json", False) else None
+    for row in rows:
+        row["commit"] = next((last[path] for path in row.pop("files") if path in last), None)
+        row["review"] = read(row.pop("reviews")) or None
+        for r in row["routes"]:
+            r["review"] = read(tree[path] for path in reviews.get(r["id"], ())) or None
+
+    def line(row):
+        moved = " -> ".join(dict.fromkeys(
+            (status or word).lower() for status, word in
+            ((row["was"], "new"), (row["now"], "gone"))))
+        why = []
+        if row["proof"]:
+            why.append(f"by {row['proof']}: {row['review'] or 'no review'}")
+        elif row["review"]:
+            why.append(row["review"])
+        if row.get("why"):
+            why.append(row["why"])
+        told = {row["proof"], row.get("old_proof")} if row["was"] != row["now"] else ()
+        rest = [r for r in row["routes"] if r["id"] not in told]
+        for r in rest[:3]:
+            say = (f"new route {r['id']}" if r["was"] is None else
+                   f"route {r['id']} gone" if r["now"] is None else
+                   f"route {r['id']} {r['was']} -> {r['now']}" if r["was"] != r["now"] else
+                   f"route {r['id']} {'has another review' if r['reviewed'] else 'edited'}")
+            if r["needs"]:
+                say += " needs " + ", ".join(r["needs"][:3]) + (
+                    f" and {len(r['needs']) - 3} more" if len(r["needs"]) > 3 else "")
+            if r["now"] is not None and r["id"] != row["proof"]:
+                say += f": {r['review'] or 'no review'}"
+            why.append(say)
+        if len(rest) > 3:
+            why.append(f"{len(rest) - 3} more route(s)")
+        if row.get("names"):
+            why.append("names " + ", ".join(row["names"][:4]))
+        return "  " + " | ".join([row["id"], row["title"], moved, "; ".join(why) or "-",
+                                  row["commit"] or "-"])
+
+    def section(title, lines):
+        if lines:
+            L.extend(["", f"{title} ({len(lines)})", *lines[:limit]])
+            if limit and len(lines) > limit:
+                L.append(f"  ... and {len(lines) - limit} more (`--limit 0` lists all)")
+
+    def dated(rev):
+        return _git("log", "-1", "--format=%h (%cd)", "--date=format-local:%Y-%m-%d %H:%M",
+                    rev).stdout.strip()
+
+    totals = [(name, len([c for c in old.claims.values() if status_of(old, c) == name]),
+               len([c for c in new.claims.values() if status_of(new, c) == name]))
+              for name in ("ESTABLISHED", "OPEN", "REFUTED", NOT_CHECKABLE)]
+    L = [f"from {dated(since)} to {dated(to)}: {count} commit(s) with pages",
+         "all claims: " + ", ".join(f"{name.lower()} {a} -> {b}"
+                                    for name, a, b in totals if a or b)]
+    if only is not None:
+        L.append(f"looking at {len(only)} claim(s), and new claims that name one of them")
+    for key, title in CHANGES:
+        section(title, [line(row) for row in rows if row["change"] == key])
+    section("OTHER TITLE", [f"  {row['id']} | {row['old_title']} -> {row['title']} | "
+                            f"{row['commit'] or '-'}" for row in rows if "old_title" in row])
+    text = [row["id"] for row in rows if row["change"] == "text"]
+    if text:
+        L += ["", f"ONLY TEXT ({len(text)})", "  " + ", ".join(text[:limit])
+              + (f", and {len(text) - limit} more" if limit and len(text) > limit else "")]
+    same = [row for row in rows if row["change"] is None]
+    if args.all and only is not None:
+        section("UNCHANGED", [line(row) for row in same])
+    elif only is not None and len(same) == len(rows):
+        L.append("nothing changed for them")
+    elif len(same) == len(rows):
+        L.append("no claim changed")
+    if new.not_checkable or old.not_checkable:
+        L += ["", "not checkable here: this clone is shallow and lacks commits that artifacts "
+                  "are pinned to; " + (new if new.not_checkable else old).pins_note()]
+    stale = []
+    if args.stale:
+        settled = {row["id"] for row in rows if args.all or row["was"] != row["now"]}
+        stale = [quote for quote in stale_quotes(new, tree)
+                 if quote[0] in settled or (args.all and only is None)]
+
+        def shorten(said, nid):
+            at = max(0, said.find(nid) - 60)
+            return ("…" if at else "") + said[at:at + 200] + ("…" if len(said) > at + 200 else "")
+        section("STILL CALLED OPEN", [
+            f"  {nid} | {new.claims[nid].status.lower()} | {path} | {shorten(said, nid)}"
+            for nid, path, said in stale])
+        if not stale:
+            L += ["", "no page calls one of them open"]
+    keep = rows if args.all else [row for row in rows if row["change"]]
+    return emit(args, {"status": "ok", "since": since, "to": to, "commits": count,
+                       "totals": {name.lower(): [a, b] for name, a, b in totals},
+                       **({"called_open": [{"id": nid, "file": path, "sentence": said}
+                                           for nid, path, said in stale]} if args.stale else {}),
+                       "changes": keep}, "\n".join(L))
+
+
 def cmd_frontier(args):
     graph, errors = compile_graph()
     report_errors(errors, brief=True)
@@ -9139,12 +9708,27 @@ def stakes_lines(graph, cid, waiting):
 def cmd_why(args):
     # Line 1 is always self-identifying (`<id> [STATUS] — …`): agents
     # habitually pipe this through `head -1` and must learn something.
-    graph, errors = compile_graph()
+    tree = None
+    if getattr(args, "at", None):
+        os.environ["GIT_NO_LAZY_FETCH"] = "1"
+        (graph, tree), = committed_graphs(_commit(args.at))
+        errors = graph.errors
+    else:
+        graph, errors = compile_graph()
     report_errors(errors, brief=True)
     n = graph.nodes.get(args.id)
     if n is None:
         unknown_node(graph, args.id)
     L = []
+    if getattr(args, "basis", False):
+        if n.kind != "claim":
+            raise SystemExit(f"{args.id!r} is a route; --basis takes a claim "
+                             f"(its target is {n.meta.get('target')})")
+        lines, rows, ends = basis_view(graph, args.id, tree)
+        L = [f"{args.id} [{status_of(graph, n)}] — {n.title}", *lines]
+        return emit(args, {"status": "ok", "id": args.id, "kind": n.kind,
+                           "node_status": n.status, "unproved_ends": ends,
+                           "basis": rows}, "\n".join(L))
     if n.kind == "route":
         reqs = n.get_list("requires")
         L.append(f"{args.id} [{status_of(graph, n)}] route — {n.title}")
@@ -9388,6 +9972,23 @@ COMMAND_LINE = (
                                        "new open claim, however many (slow)")),
       ("--strict", dict(_FLAG, help="fail on warnings")))),
     ("preview", (), "research-state delta of the working tree vs HEAD", (_JSON,)),
+    ("changed", (), "what is new, proved, refuted or lost between two commits, one "
+     "line per claim with its route, verdict and commit; reads git alone, no checkout",
+     (_JSON,
+      ("ids", {"nargs": "*", "metavar": "ID",
+               "help": "only these claims (or the targets of these routes), and new "
+                       "claims that name one of them"}),
+      ("--since", {"required": True, "metavar": "COMMIT",
+                   "help": "a commit, or a date: the last commit before it"}),
+      ("--to", {"default": "HEAD", "metavar": "COMMIT", "help": "default HEAD"}),
+      ("--named-in", {"metavar": "FILE",
+                      "help": "only claims that this file names (- for stdin)"}),
+      ("--all", dict(_FLAG, help="with ids or --named-in: the unchanged ones too")),
+      ("--stale", dict(_FLAG, help="also the sentences, in pages and notes, that still call "
+                                   "a claim open which was settled since (with --all: any "
+                                   "settled claim)")),
+      ("--limit", {"type": int, "default": 50, "metavar": "N",
+                   "help": "print N lines of each kind (default 50; 0: all)"}))),
     ("status", (), "one-screen program state: goals, frontier, locks", (_JSON,)),
     ("frontier", (), "open holes grouped by the goals they serve "
      "(necessity-ranked, with the path each hole unblocks)",
@@ -9398,7 +9999,11 @@ COMMAND_LINE = (
       ("--limit", {"type": int, "default": 20, "metavar": "N",
                    "help": "print the first N holes of each list (default 20; 0: all)"}))),
     ("why", (), "derivation if established; decomposition, why-it-matters and "
-     "stakes-both-ways if open", (_JSON, _ID)),
+     "stakes-both-ways if open",
+     (_JSON, _ID,
+      ("--basis", dict(_FLAG, help="everything the claim rests on, down to the unproved "
+                                   "ends, in reading order, with status and review")),
+      ("--at", {"metavar": "COMMIT", "help": "as committed there; reads git alone"}))),
     ("context", (), "bounded context packet (statement, derivation, routes, "
      "reusable claims, dead space)",
      (_JSON, _ID,
@@ -9465,6 +10070,9 @@ def _plain_args(argv):
             words.append(a)
             last = i
         i += 1
+    if any(how.get("required") and values[key(name)] is None
+           for name, how in options.items()):
+        return None
     if slot is None or slot[1] is None:
         if len(words) != (slot is not None):
             return None
@@ -9503,9 +10111,16 @@ def _full_args(argv):
     return p.parse_args(argv)
 
 
+def _without_files(args):
+    # an empty graph would be a wrong answer: the claims are all in git
+    raise SystemExit(f"no files are checked out in {REPO}. `cairn changed --since <commit>` and "
+                     "`cairn why <id> --at <commit>` read git alone; the others need a checkout")
+
+
 def main():
     COMMANDS.update({
         "check": cmd_check, "build": cmd_check, "preview": cmd_preview,
+        "changed": cmd_changed,
         "status": cmd_status, "frontier": cmd_frontier, "why": cmd_why,
         "context": cmd_context, "search": cmd_search, "relevant": cmd_search,
         "impact": cmd_impact, "lock": cmd_lock, "unlock": cmd_unlock,
@@ -9520,6 +10135,10 @@ def main():
         # last of them at exit) cost as much as loading it.
         gc.disable()
     fn = COMMANDS[args.cmd]
+    if (args.cmd not in ("changed", "telemetry", "unlock") and not getattr(args, "at", None)
+            and not os.path.isdir(RESEARCH_DIR)
+            and _git("cat-file", "-e", "HEAD:research").returncode == 0):
+        fn = _without_files
     t0 = time.perf_counter_ns()
     cpu0 = time.process_time_ns()
     try:
