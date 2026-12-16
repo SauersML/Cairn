@@ -1554,6 +1554,7 @@ class _ClaimText:
                        frozenset(_ones(live ^ (1 << len(segment.keys)) - 1)))
                       for segment, live in parts]
         _load_bodies([nodes[i] for i in rest])
+        self.rest = {}
         self.rest = {ids[i]: self.features(ids[i]) for i in rest}
         self.changed = Counter()
         for features in self.rest.values():
@@ -1561,6 +1562,8 @@ class _ClaimText:
         self._df, self._vectors = {}, {}
 
     def features(self, cid):
+        if cid in self.rest:
+            return self.rest[cid]
         claim = self.claims[cid]
         words = [w for w in _words(claim.title + " " + claim.body)
                  if w not in _DROPPED]
@@ -1582,11 +1585,28 @@ class _ClaimText:
         import math
         vector = self._vectors.get(cid)
         if vector is None:
-            features = self.rest.get(cid) or self.features(cid)
             vector = self._vectors[cid] = {
                 f: math.log(1 + self.total / self.df(f))
-                for f in features if self.df(f) <= self.cutoff}
+                for f in self.features(cid) if self.df(f) <= self.cutoff}
         return vector
+
+    def may_reach(self, cid, mine, length, enough):
+        """False once enough of the claim's own words are counted to know that
+        its cosine with `mine` stays below `enough`."""
+        import math
+        if enough <= 0:
+            return True
+        features = self.features(cid)
+        dot = sum(mine[f] ** 2 for f in features if f in mine)
+        room = (dot / (length * enough)) ** 2 * (1 + 1e-9) - dot
+        for feature in features:
+            if room < 0:
+                return False
+            if feature not in mine:
+                n = self.df(feature)
+                if n <= self.cutoff:
+                    room -= math.log(1 + self.total / n) ** 2
+        return room >= 0
 
 
 def nearest_established(graph, new_ids, limit=3, floor=0.12):
@@ -1601,32 +1621,39 @@ def _nearest_established(graph, new_ids, limit, floor):
     text = _ClaimText(graph) if new_ids else None
     for cid in new_ids:
         mine = text.vector(cid)
-        length = math.sqrt(math.fsum(w * w for w in mine.values()))
-        shared = []  # (approximate dot product, established id)
+        total = math.fsum(w * w for w in mine.values())
+        length = math.sqrt(total) or 1.0
+        # Both vectors weigh a shared word alike, so another claim is at least
+        # as long as what it shares: cosine <= sqrt(dot) / length. The commonest
+        # words together cannot lift anybody over the floor; leave their long
+        # lists alone and give everybody the benefit of the doubt.
+        skipped, counted = 0.0, []
+        for feature, weight in sorted(mine.items(), key=lambda item: item[1]):
+            weight *= weight
+            if not counted and skipped + weight <= max(0.0, floor) ** 2 * total / 2:
+                skipped += weight
+            else:
+                counted.append((feature, weight))
+        near = []  # (dot product of the counted words, established id)
         for segment, live, _ in text.parts:
             dots = [0.0] * len(segment.keys)
-            for feature, weight in mine.items():
-                weight *= weight
+            for feature, weight in counted:
                 for i in segment.holders(feature):
                     dots[i] += weight
-            shared += [(dot, oid) for dot, oid, flag in zip(
-                           dots, segment.keys, _flags(live, len(dots)))
-                       if dot and flag == "1" and oid in graph.established]
+            near += [(dot, oid) for dot, oid, flag in zip(
+                         dots, segment.keys, _flags(live, len(dots)))
+                     if (dot or floor <= 0) and flag == "1"
+                     and oid in graph.established]
         for oid, features in text.rest.items():
             if oid in graph.established:
-                dot = sum(mine[f] ** 2 for f in features if f in mine)
-                if dot:
-                    shared.append((dot, oid))
-        # Both vectors weigh a shared word alike, so the other claim is at
-        # least as long as what it shares: cosine <= sqrt(dot) / length. Going
-        # down that bound, stop once nobody left can enter the list.
-        shared.sort(reverse=True)
+                near.append((sum(w for f, w in counted if f in features), oid))
+        near.sort(reverse=True)
         best = []
-        for dot, oid in shared:
-            bound = math.sqrt(dot) / length + 1e-9
-            if bound < floor or (len(best) == limit and bound < best[-1][0]):
-                break
-            if oid != cid:
+        for dot, oid in near:
+            enough = best[-1][0] if len(best) == limit else floor
+            if math.sqrt(dot + skipped) / length + 1e-9 < enough:
+                break  # nor can anybody further down
+            if oid != cid and text.may_reach(oid, mine, length, enough):
                 score = cosine(mine, text.vector(oid))
                 if score >= floor:
                     best = sorted(best + [(score, oid)], reverse=True)[:limit]
