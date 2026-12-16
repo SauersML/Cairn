@@ -1249,7 +1249,7 @@ def _text_segments(name, keys, stamps, build, settled=None, otherwise="scan"):
     parts, rest = covered()
     fresh = outdated()
     if len(fresh) > TEXT_SCAN:
-        lock = _text_lock(name, 20.0 if otherwise == "wait" else 0.0)
+        lock = _text_lock(name, 60.0 if otherwise == "wait" else 0.0)
         try:
             if lock is not None:
                 parts, rest = covered()  # somebody may just have finished
@@ -1258,7 +1258,7 @@ def _text_segments(name, keys, stamps, build, settled=None, otherwise="scan"):
                 base = [part for part in parts if part[2] == name]
                 known = [i for part in base for i in
                          part[0].align(keys, stamps, range(len(keys)))[1]]
-                tier, chosen = name, None
+                tier = name
                 if base and len(known) <= len(keys) // 8 + TEXT_SCAN:
                     tier, wanted = name + "-recent", set(known)
                 else:
@@ -1667,18 +1667,25 @@ def semantic_affinity(vecs, threshold=0.16, per_node=3,
     pairs = []
     for cid, vector in vecs.items():
         votes = {}
-        rare = sorted((token for token in vector
-                       if 1 < len(postings[token]) <= candidate_posting),
-                      key=lambda token: len(postings[token]))
+        rare = [token for token in vector
+                if 1 < len(postings[token]) <= candidate_posting]
+        rare.sort(key=lambda token: len(postings[token]))
         for token in rare[:candidate_features]:
             peers = postings[token]
             weight = vector[token]
             for other in peers:
                 if other > cid:
                     votes[other] = votes.get(other, 0.0) + weight * vecs[other][token]
-        candidates = sorted(votes, key=lambda other: (votes[other], other),
-                            reverse=True)[:candidate_limit]
+        candidates = votes
+        if len(votes) > candidate_limit:
+            candidates = sorted(votes, key=lambda other: (votes[other], other),
+                                reverse=True)[:candidate_limit]
+        length = norms[cid]
         for other in candidates:
+            # shared features cannot outweigh the shorter vector
+            if (min(length, norms[other]) + 1e-9
+                    < threshold * max(length, norms[other])):
+                continue
             left, right = vector, vecs[other]
             if len(right) < len(left):
                 left, right = right, left
