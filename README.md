@@ -502,8 +502,7 @@ change:
 - A route whose file has an error no longer counts as a proof. It is
   `INVALIDATED` until the file is repaired, so a graph with such routes can show
   **fewer established claims** than before.
-- `A ⟺ B` is no longer reported as circular once other premises of the two
-  routes are proved.
+- `A ⟺ B` is no longer reported as circular once `A` or `B` is proved.
 - `check` and `preview` compare with exactly what HEAD holds, also after
   renames, with untracked files and with more than 200 changed files.
 - A malformed node is shown with its error instead of crashing the command.
