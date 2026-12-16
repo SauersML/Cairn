@@ -310,12 +310,11 @@ def parse_frontmatter(text, path):
     if text.startswith("---\n"):
         end = text.find("\n---\n", 3)
         if end >= 0:
-            head = text[4:end]
-            # a fence may carry whitespace, so any other dashes are suspect
-            if "---" not in head:
-                meta = _parse_header(head)
-                if meta is not None:
-                    return meta, text[end + 5:].strip("\n")
+            # An earlier fence, one with whitespace around it, is no header
+            # line, so _parse_header would refuse.
+            meta = _parse_header(text[4:end])
+            if meta is not None:
+                return meta, text[end + 5:].strip("\n")
     return _parse_lines(text, path)
 
 

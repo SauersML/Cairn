@@ -192,14 +192,48 @@ class RepositoryTests(unittest.TestCase):
 
     def test_the_first_file_gets_the_credit_not_the_first_id(self):
         self.claim("goal", "root: true\n")
-        self.route("a", "goal")
-        self.route("a-b", "goal")          # "a-b.md" < "a.md", but "a" < "a-b"
+        self.route("ra", "goal")
+        self.route("ra-b", "goal")     # "ra-b.md" < "ra.md", but "ra" < "ra-b"
         self.git("init", "-q")
         self.commit()
         self.route("zz", "goal")
         cairn = load_cairn(self.root)
         current, _ = cairn.compile_graph(use_cache=False)
-        self.assertEqual("a-b", cairn.head_graph(current).provenance["goal"])
+        old = cairn.head_graph(current)
+        self.assertEqual({"goal", "ra", "ra-b"}, set(old.nodes))
+        self.assertEqual("ra-b", old.provenance["goal"])
+
+    def test_a_graph_is_reused_only_when_it_would_solve_alike(self):
+        self.claim("goal", "root: true\n")
+        self.git("init", "-q")
+        self.commit()
+        cairn = load_cairn(self.root)
+        for extra, title, alike in (("root: true\n", "another title", True),
+                                    ("root: 1\n", "a title", False),
+                                    ("", "a title", False)):
+            self.claim("goal", extra, title, "another body")
+            current, _ = cairn.compile_graph(use_cache=False)
+            old = cairn.previous_graph({"goal"}, current)
+            self.assertEqual(alike, old is current, extra)
+            self.assertEqual(["goal"], old.roots)
+
+    def test_head_is_read_with_the_newlines_open_would_give(self):
+        self.claim("goal", "root: true\n")
+        for nid, newline in (("dos", b"\r\n"), ("mac", b"\r")):
+            self.route(nid, "goal")
+            path = self.research / f"{nid}.md"
+            path.write_bytes(path.read_bytes().replace(b"\n", newline))
+        self.git("init", "-q")
+        self.commit()
+        cairn = load_cairn(self.root)
+        plain, _ = cairn.compile_graph(use_cache=False)
+        for nid in ("dos", "mac"):
+            self.claim(nid)
+        current, _ = cairn.compile_graph(use_cache=False)
+        for old in (cairn.head_graph(current),
+                    cairn.previous_graph({"dos", "mac"}, current)):
+            self.assertEqual({n.id: (n.meta, n.body) for n in plain.nodes.values()},
+                             {n.id: (n.meta, n.body) for n in old.nodes.values()})
 
     def test_no_history_and_no_git(self):
         self.claim("one", "root: true\n")
