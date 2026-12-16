@@ -1788,35 +1788,51 @@ def _similar_titles(claims, only_ids):
     """(cid, oid) with title words overlapping by DUP_LEXICAL or more, each
     unordered pair once, in claim order.
 
-    Two such sets share at least that fraction of either one. So order all
-    words from rare to common: one of the few rarest of each set, as many as it
-    could do without and one more, is in the other's few rarest too.
+    Order the words of every title from rare to common, and look at the first
+    one a pair has in common, at place i of k words and j of m: what they share
+    is at most min(k - i, m - j) words, and sets that similar share at least
+    `needed(k, m)`. So only the rare end of a title is worth looking up, and
+    whole groups of equally long titles can be passed over.
     """
     import math
     from collections import Counter
     toks = {cid: _tokens(c.title) for cid, c in claims.items()}
-    seen = Counter()
+    seen, need = Counter(), {}
     for words in toks.values():
         seen.update(words)
 
+    def needed(k, m):
+        if (k, m) not in need:
+            share = DUP_LEXICAL / (1 + DUP_LEXICAL) * (k + m)
+            need[k, m] = max(2, math.ceil(share - 1e-9))
+        return need[k, m]
+
     def rarest(words):
-        keep = len(words) - math.ceil(DUP_LEXICAL * len(words) - 1e-9) + 1
-        return sorted(words, key=lambda word: (seen[word], word))[:keep]
+        k = len(words)
+        # no partner can be shorter than this, nor share fewer words
+        keep = k - needed(k, math.ceil(DUP_LEXICAL * k - 1e-9)) + 1
+        return sorted(words, key=lambda word: (seen[word], word))[:max(0, keep)]
 
     probes = {cid: rarest(toks[cid]) for cid in claims
               if only_ids is None or cid in only_ids}
     wanted = {word for words in probes.values() for word in words}
-    postings = {}
+    postings = {}  # word -> {(title length, place of the word): claims}
     for cid, words in toks.items():
-        for word in probes[cid] if only_ids is None else words & wanted:
-            postings.setdefault(word, []).append(cid)
+        for j, word in (enumerate(probes[cid]) if only_ids is None else
+                        ((0, word) for word in words & wanted)):
+            postings.setdefault(word, {}).setdefault((len(words), j), []).append(cid)
     for cid, words in probes.items():
-        mine = toks[cid]
-        for oid in sorted({oid for word in words for oid in postings[word]}):
+        mine, found = toks[cid], set()
+        k = len(mine)
+        for i, word in enumerate(words):
+            for (m, j), group in postings[word].items():
+                if min(k - i, m - j) >= needed(k, m):
+                    found.update(group)
+        for oid in sorted(found):
             if oid == cid or (oid < cid and oid in probes):
                 continue  # report each unordered pair once
             shared = len(mine & toks[oid])
-            if shared >= 2 and not (shared / (len(mine) + len(toks[oid]) - shared)
+            if shared >= 2 and not (shared / (k + len(toks[oid]) - shared)
                                     < DUP_LEXICAL):
                 yield cid, oid
 
