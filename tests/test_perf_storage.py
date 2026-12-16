@@ -241,7 +241,9 @@ class IncrementalTests(Project):
         for name in ("README.md", "FRONTIER.md", "left.md.swp", "x.txt"):
             (self.root / "research" / name).write_text("not a node")
             self.assertTrue(self.check_same().cache_hit, name)
-        (self.root / "research" / "Bad Name.md").write_text("---\nrg: 2\n---\n")
+        bad = self.root / "research" / "Bad Name.md"
+        bad.write_text("---\nrg: 2\n---\n")
+        age(bad)
         self.check_same()
         (self.root / "elsewhere.md").write_text(
             "---\nrg: 2\nid: linked\nkind: claim\ntitle: Linked\n---\n")
@@ -311,6 +313,21 @@ class LazyTests(Project):
         self.assertEqual(other.sig, ("right.md", st.st_mtime_ns, st.st_size, st.st_ino))
         made = self.cairn.Node({"id": "x"}, "b", "/a/x.md", "claim", "/a")
         self.assertEqual((made.relpath, made.sig, made.title), ("x.md", None, "(untitled)"))
+
+    def test_a_restored_graph_may_derive_a_nodes_lists_on_demand(self):
+        class Restored:
+            def _node_list(self, nid, name):
+                return [nid, name]
+        self.seed_graph()
+        write(self.root, "left", body="So this one is parsed, not cached.")
+        for node in self.cairn.compile_graph()[0].nodes.values():
+            self.assertIsInstance(node.blocked_on, list)
+        for node in self.cairn.load_nodes([]).values():
+            self.assertEqual((node.status_reasons, node.blocked_on), ([], []))
+            self.assertIs(node.blocked_on, node.blocked_on)
+        for node in self.cairn.load_nodes([]).values():
+            node._graph = Restored()
+            self.assertEqual(node.blocked_on, [node.id, "blocked_on"])
 
     def test_relative_paths_are_what_relpath_says(self):
         for path, root in (("/a/b/c.md", "/a"), ("/a/c.md", "/a"), ("/c.md", "/"),
