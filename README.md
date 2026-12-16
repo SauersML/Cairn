@@ -404,6 +404,10 @@ nearest ancestor of the working directory containing a `research/`
 directory. (`preview` and `check --changed` additionally assume the
 cairn root is the git repository root.)
 
+Cairn only asks git questions (`status`, `log`, `cat-file` and the like).
+It never commits, merges or rebases, so no git setting of yours, `rerere`
+included, can change a page through it.
+
 ## Quick start
 
 Cairn is one dependency-free Python file. **Commit it into the repo it
