@@ -1804,32 +1804,40 @@ window.addEventListener('DOMContentLoaded',function(){
 # Search is over ids, titles and rendered statements at once, ranked so that
 # an exact id beats a prefix beats a title hit beats a body hit -- typing a
 # slug goes straight there, typing a phrase finds the node that argues it.
+# Statements are read only when ids and titles leave room in the list, since
+# no statement hit can outrank one of those: in shards, as they arrive, a few
+# milliseconds at a time, so that typing never waits for the corpus.
 SEARCH_JS = r"""
 (function(){
 var $=function(i){return document.getElementById(i)};
 var pal=$('pal'),q=$('palq'),hits=$('palhits'),scrim=$('scrim'),cnt=$('palcount');
-var CORPUS=null,loading=null,rows=[],cur=0;
+var CORPUS=null,ROW={},TEXT=[],rows=[],cur=0,search=0,LIMIT=40;
+var idOrder=new Intl.Collator().compare;
 function corpus(){
  if(CORPUS)return CORPUS;
- var base=[];
+ CORPUS=[];
+ var add=function(id,kind,status,goal,title){CORPUS.push(ROW[id]={id:id,
+  kind:kind,status:status,goal:goal,title:title,text:'',lid:id.toLowerCase(),
+  lti:title.toLowerCase()})};
  for(var i=0;i<DATA.claims.length;i++){var c=DATA.claims[i];
-  base.push({id:c.id,kind:'claim',status:c.status,goal:c.goal,
-   title:c.title,text:''})}
+  add(c.id,'claim',c.status,c.goal,c.title)}
  var R=DATA.routes||{};
- for(var k in R)base.push({id:k,kind:'route',status:R[k].status||'',
-   title:R[k].title||k,text:''});
- return base;
+ for(var k in R)add(k,'route',R[k].status||'',false,R[k].title||k);
+ return CORPUS;
 }
-function loadCorpus(){
- if(CORPUS||loading)return loading;
- loading=fetch('data/search.json').then(function(r){
+// One shard of statements: a promise of its rows, or of none if unreadable.
+function texts(k){
+ if(k<DATA.texts&&!TEXT[k])TEXT[k]=fetch('data/search-'+k+'.json').then(function(r){
   if(!r.ok)throw new Error('search index unavailable');return r.json()})
-  .then(function(x){CORPUS=x;render();return x})
-  .catch(function(){return corpus()});
- return loading;
+  .then(function(x){
+   var out=[];
+   for(var id in x)if(ROW[id]){ROW[id].text=x[id];out.push(ROW[id])}
+   return out})
+  .catch(function(){return []});
+ return TEXT[k];
 }
 function score(o,ql,ws){
- var id=o.id.toLowerCase(),ti=o.title.toLowerCase(),s=0,i;
+ var id=o.lid,ti=o.lti,s=0,i;
  if(id===ql)return 1000;
  if(id.indexOf(ql)===0)s=Math.max(s,600);
  else if((i=id.indexOf(ql))>=0)s=Math.max(s,420-i);
@@ -1839,11 +1847,16 @@ function score(o,ql,ws){
   var all=true;for(i=0;i<ws.length;i++)if(ti.indexOf(ws[i])<0){all=false;break}
   if(all)s=Math.max(s,300);
  }
- if(!s){var j=o.text.toLowerCase().indexOf(ql);
-  if(j>=0)s=150-Math.min(j/60,60);
-  else if(ws.length>1){var a2=true;
-   for(i=0;i<ws.length;i++)if(o.text.toLowerCase().indexOf(ws[i])<0){a2=false;break}
-   if(a2)s=80}}
+ return bonus(o,s);
+}
+function scoreText(o,ql,ws){
+ var t=o.text.toLowerCase(),j=t.indexOf(ql),i;
+ if(j>=0)return bonus(o,150-Math.min(j/60,60));
+ if(ws.length<2)return 0;
+ for(i=0;i<ws.length;i++)if(t.indexOf(ws[i])<0)return 0;
+ return bonus(o,80);
+}
+function bonus(o,s){
  if(s){if(o.goal)s+=45;if(o.kind==='claim')s+=12}
  return s;
 }
@@ -1861,19 +1874,45 @@ function snippet(o,ql){
  return (a?'…':'')+mark(o.text.slice(a,b),ql)+(b<o.text.length?'…':'');
 }
 function render(){
- var ql=q.value.trim().toLowerCase();
- rows=[];
- if(ql){
-  var ws=ql.split(/\s+/).filter(Boolean),C=corpus(),scored=[];
-  for(var i=0;i<C.length;i++){var s=score(C[i],ql,ws);if(s>0)scored.push([s,C[i]])}
-  scored.sort(function(a,b){return b[0]-a[0]||a[1].id.localeCompare(b[1].id)});
-  rows=scored.slice(0,40).map(function(p){return p[1]});
- }
- cur=0;
+ var ql=q.value.trim().toLowerCase(),mine=++search;
+ rows=[];cur=0;
  if(!ql){hits.innerHTML='';cnt.textContent='';return}
+ var ws=ql.split(/\s+/).filter(Boolean),C=corpus(),scored=[],rest=new Set();
+ for(var i=0;i<C.length;i++){var s=score(C[i],ql,ws);
+  if(s>0)scored.push([s,C[i]]);else rest.add(C[i])}
+ if(scored.length>=LIMIT||!DATA.texts){show_(scored,ql,true);return}
+ show_(scored,ql,false);
+ var k=0,shown=scored.length,painted=Date.now();
+ (function next(){
+  if(mine!==search)return;
+  if(k>=DATA.texts){show_(scored,ql,true);return}
+  for(var ahead=1;ahead<6;ahead++)texts(k+ahead);
+  texts(k++).then(function(part){
+   var at=0;
+   (function slice(){
+    if(mine!==search)return;
+    var stop=Date.now()+8;
+    while(at<part.length&&Date.now()<stop){
+     var o=part[at++];
+     if(rest.has(o)){var s=scoreText(o,ql,ws);if(s>0)scored.push([s,o])}
+    }
+    if(scored.length>shown&&Date.now()>painted+200){
+     show_(scored,ql,false);shown=scored.length;painted=Date.now()}
+    if(at<part.length)setTimeout(slice,0);else if(k%8)next();else setTimeout(next,0);
+   })();
+  });
+ })();
+}
+// Draw the best hits so far; a selection already moved stays on its row.
+function show_(scored,ql,done){
+ var kept=cur&&rows[cur];
+ scored.sort(function(a,b){return b[0]-a[0]||idOrder(a[1].id,b[1].id)});
+ rows=scored.slice(0,LIMIT).map(function(p){return p[1]});
+ cur=Math.max(0,kept?rows.indexOf(kept):0);
  if(!rows.length){
-  hits.innerHTML='<li class="sel"><span class="ttl">No match for &ldquo;'
-   +esc(q.value.trim())+'&rdquo;</span></li>';cnt.textContent='0 results';return}
+  hits.innerHTML='<li class="sel"><span class="ttl">'+(done?'No match for &ldquo;'
+   +esc(q.value.trim())+'&rdquo;':'Reading statements&hellip;')+'</span></li>';
+  cnt.textContent=done?'0 results':'';return}
  hits.innerHTML=rows.map(function(o,i){
   var chip=o.kind==='route'
    ?'<span class="chip route">'+(o.status==='INVALIDATED'?'failed':'route')+'</span>'
@@ -1882,7 +1921,8 @@ function render(){
   return '<li class="'+(i===cur?'sel':'')+'" data-i="'+i+'">'+chip
    +'<span class="ttl">'+mark(o.title,ql)+'<span class="sub">'+mark(o.id,ql)
    +'</span>'+(sn?'<span class="snip">'+sn+'</span>':'')+'</span></li>'}).join('');
- cnt.textContent=rows.length+(rows.length===40?'+ results':' results');
+ cnt.textContent=rows.length+(rows.length===LIMIT?'+ results':' results')
+  +(done?'':', reading statements\u2026');
  Array.prototype.forEach.call(hits.children,function(li){
   li.onmouseenter=function(){sel(+li.dataset.i)};
   li.onclick=function(){go(+li.dataset.i)}});
@@ -1902,7 +1942,7 @@ function go(i){
  selectById(o.id);
 }
 function open_(){pal.classList.add('on');scrim.classList.add('on');
- q.value='';render();loadCorpus();setTimeout(function(){q.focus()},20)}
+ q.value='';render();setTimeout(function(){q.focus()},20)}
 function close(){pal.classList.remove('on');scrim.classList.remove('on');q.blur()}
 $('openSearch').onclick=open_;
 scrim.onclick=close;
@@ -2728,19 +2768,53 @@ color:var(--mut2);font-size:10.5px;display:flex;gap:1.4em}
 <span><b>esc</b> close</span><span id="palcount"></span></div>
 </div>
 <aside id="panel"><button class="x" id="closepanel">&times;</button><div id="panelbody"></div></aside></main>
+<script type="application/json" id="graphdata">__DATA__</script>
 <script>
-const DATA=__DATA__;
+// The page carries each fact once; what the rest of this script reads --
+// which routes enter or need a claim, how a route draws -- is derived here.
+function unpack(d){
+ const routes={},links=[],junctions=[],dead=[];
+ for(const c of d.claims){
+  c.impact=c.impact||0;c.into=[];c.needs=[];
+  for(const k of ['refuted_by','refuters','kills'])c[k]=c[k]||[];
+ }
+ const id=i=>d.claims[i].id;
+ for(const r of d.routes){
+  const route=r.id,target=id(r.target),title=r.title;
+  d.claims[r.target].into.push(route);
+  for(const i of r.requires)d.claims[i].needs.push(route);
+  const requires=r.requires.map(id),killers=r.killers||[];
+  const failed=r.status==='INVALIDATED';
+  routes[route]={title,target,requires,dead:failed,killers,status:r.status,
+   touched:r.touched,blocked:(r.blocked||[]).map(id)};
+  if(requires.length===1)links.push({route,target,title,dead:failed,source:requires[0]});
+  else if(requires.length)junctions.push({route,target,title,dead:failed,requires});
+  else if(failed)dead.push({route,target,title,killers});
+ }
+ return Object.assign(d,{routes,links,junctions,dead});
+}
+const DATA=unpack(JSON.parse(document.getElementById('graphdata').textContent));
 const panel=document.getElementById('panel');
 const pbody=document.getElementById('panelbody');
-const esc=t=>{const d=document.createElement('i');d.textContent=t;return d.innerHTML};
+const ESC={'&':'&amp;','<':'&lt;','>':'&gt;'};
+const esc=t=>t==null?'':String(t).replace(/[&<>]/g,c=>ESC[c]);
 let panelLoad=0;
 const openPanel=()=>panel.classList.add('open');
 const closePanel=()=>{panelLoad++;panel.classList.remove('open')};
 document.getElementById('closepanel').onclick=closePanel;
 const DETAIL={},DETAIL_LOAD={};
+// CRC-32 of the id: the generator files statements by the same number.
+function shardOf(id,count){
+ let h=-1;
+ for(let i=0;i<id.length;i++){
+  h^=id.charCodeAt(i);
+  for(let k=0;k<8;k++)h=h&1?(h>>>1)^0xEDB88320:h>>>1;
+ }
+ return (~h>>>0)%count;
+}
 function detailFor(id){
  if(DETAIL[id])return Promise.resolve(DETAIL[id]);
- const key=/^[a-z0-9]/.test(id)?id[0]:'_';
+ const key=shardOf(id,DATA.shards);
  if(!DETAIL_LOAD[key])DETAIL_LOAD[key]=fetch('data/details-'+key+'.json')
   .then(r=>{if(!r.ok)throw new Error('detail unavailable');return r.json()})
   .then(rows=>{Object.assign(DETAIL,rows);return rows});
@@ -2757,17 +2831,39 @@ function frontierHome(){
   h+='</ul>';
  }
  h+='<h3 class="sec">Frontier</h3><ul class="fr">';
- for(const c of DATA.claims.filter(c=>c.frontier).sort((a,b)=>b.impact-a.impact))
-  h+=`<li data-id="${c.id}">${esc(c.title)}<br><span class="imp">${c.id} &middot; ${c.impact} live route(s)${c.lock?' &middot; claimed ('+esc(c.lock)+')':''}</span></li>`;
  h+='</ul>';
- const lib=DATA.claims.filter(c=>c.status==='ESTABLISHED').sort((a,b)=>a.title.localeCompare(b.title));
- h+=`<details><summary>Library &mdash; ${lib.length} established</summary><ul class="fr">`;
- for(const c of lib)h+=`<li data-id="${c.id}">${esc(c.title)}<br><span class="imp">${c.id}</span></li>`;
- h+='</ul></details>';
+ const holes=DATA.claims.filter(c=>c.frontier).sort((a,b)=>b.impact-a.impact);
+ const lib=DATA.claims.filter(c=>c.status==='ESTABLISHED');
+ h+=`<details><summary>Library &mdash; ${lib.length} established</summary><ul class="fr"></ul></details>`;
  pbody.innerHTML=h;
  pbody.querySelectorAll('li').forEach(li=>li.onclick=()=>selectById(li.dataset.id));
  if(window.cairnTypeset)cairnTypeset(pbody);
+ const lists=pbody.querySelectorAll('ul'),library=pbody.querySelector('details');
+ longList(lists[lists.length-2],holes,c=>`${esc(c.title)}<br><span class="imp">${c.id} &middot; ${c.impact} live route(s)${c.lock?' &middot; claimed ('+esc(c.lock)+')':''}</span>`);
+ library.ontoggle=()=>{library.ontoggle=null;
+  lib.sort((a,b)=>a.title.localeCompare(b.title));
+  longList(lists[lists.length-1],lib,c=>`${esc(c.title)}<br><span class="imp">${c.id}</span>`)};
  openPanel();
+}
+// A list of claims, a screenful or two at a time: ten thousand entries built
+// and typeset at once is seconds of a frozen page, for a list nobody scrolls.
+function longList(ul,claims,label){
+ let shown=0;
+ const more=()=>{
+  const first=ul.children.length;
+  ul.insertAdjacentHTML('beforeend',claims.slice(shown,shown+100)
+   .map(c=>`<li data-id="${c.id}">${label(c)}</li>`).join(''));
+  shown=Math.min(claims.length,shown+100);
+  Array.prototype.slice.call(ul.children,first).forEach(li=>{
+   li.onclick=()=>selectById(li.dataset.id);
+   if(window.cairnTypeset)cairnTypeset(li)});
+  if(shown===claims.length)return;
+  const li=document.createElement('li'),button=document.createElement('button');
+  button.textContent='show more ('+(claims.length-shown)+' remaining)';
+  button.onclick=()=>{li.remove();more()};
+  li.append(button);ul.append(li);
+ };
+ more();
 }
 document.getElementById('frontierbtn').onclick=frontierHome;
 let selectById=id=>{};
@@ -3327,19 +3423,25 @@ const _ends=l=>[l.source.id||l.source,l.target.id||l.target];
 // obstruction edges of every dead route sharing a killer came along too --
 // which is why unrelated red edges lit up.  An edge belongs to exactly one
 // route, so the set is exactly the edges of the routes that touch this node.
-function focusSet(d){
- const routes=new Set(),keep=new Set([d.id]),edges=new Set();
- if(d.type==='claim'){
-  for(const l of REAL){
-   const[a,b]=_ends(l);
-   if((a===d.id||b===d.id)&&l.route)routes.add(l.route);
-  }
- }else if(d.route)routes.add(d.route);
+let edgesAt=null,edgesOf=null;   // edges by endpoint and by route
+function indexEdges(){
+ edgesAt=new Map();edgesOf=new Map();
+ const file=(map,key,l)=>{const seen=map.get(key);if(seen)seen.push(l);else map.set(key,[l])};
  for(const l of REAL){
   const[a,b]=_ends(l);
-  const mine=(l.route&&routes.has(l.route))||a===d.id||b===d.id;
-  if(mine){edges.add(l);keep.add(a);keep.add(b)}
+  file(edgesAt,a,l);if(b!==a)file(edgesAt,b,l);
+  if(l.route)file(edgesOf,l.route,l);
  }
+}
+function focusSet(d){
+ if(!edgesAt)indexEdges();   // once: hovering must not read every edge
+ const routes=new Set(),keep=new Set([d.id]),edges=new Set();
+ const touching=edgesAt.get(d.id)||[];
+ if(d.type==='claim'){for(const l of touching)if(l.route)routes.add(l.route)}
+ else if(d.route)routes.add(d.route);
+ const add=l=>{edges.add(l);for(const id of _ends(l))keep.add(id)};
+ touching.forEach(add);
+ for(const rid of routes)(edgesOf.get(rid)||[]).forEach(add);
  return {keep,edges};
 }
 function highlight(d){
@@ -3445,14 +3547,16 @@ function sameSet(a,b){
 function counterfactual(id){
  let prevInv=new Set(),prevRef=new Set(),seen=new Set(['|']);
  for(let step=0;step<64;step++){
-  const est=new Set([id]);for(const x of prevRef)est.delete(x);
-  let changed=true;
-  while(changed){changed=false;
-   for(const [rid,r] of routeEntries){
-    if(prevInv.has(rid)||prevRef.has(r.target)||est.has(r.target))continue;
-    if(r.requires.every(q=>est.has(q))){est.add(r.target);changed=true}
-   }
-  }
+  // Forward chaining: a route fires when its last missing premise arrives.
+  const est=new Set(prevRef.has(id)?[]:[id]),missing=new Map(),queue=[...est];
+  const fire=(rid,r)=>{
+   if(prevInv.has(rid)||prevRef.has(r.target)||est.has(r.target))return;
+   est.add(r.target);queue.push(r.target)};
+  for(const [rid,r] of routeEntries)if(!r.requires.length)fire(rid,r);
+  for(let i=0;i<queue.length;i++)for(const rid of claimById[queue[i]].needs){
+   const r=DATA.routes[rid];
+   const left=(missing.has(rid)?missing.get(rid):r.requires.length)-1;
+   missing.set(rid,left);if(!left)fire(rid,r)}
   const ref=new Set();
   for(const c of DATA.claims)if((c.refuters||[]).some(q=>est.has(q)))ref.add(c.id);
   const inv=new Set();
@@ -4087,14 +4191,17 @@ def _render_source(text):
 
 
 def _render_site_job(job, ids):
-    """Bring one job's pages, and the data shard made of them, up to date.
+    """Bring one job's pages, and the data shards made of them, up to date.
 
     An item is [file, title, head, text, verbatim, (size, sig) of a page that
     already ends in this text's HTML or None, whether that page is itself
     current, JSON before the HTML in the shard, JSON after it].  Returns, per
     item, None for a page left alone or [size, sig, dependencies or None if
-    they were not derived again], and the shard's identity."""
-    rows, shard = [], []
+    they were not derived again], and each shard's identity.  job["shards"]
+    lists [n, file, digest of its inputs]: the items since the last one, up to
+    the n-th, make up `file`."""
+    rows, shards, shard = [], [], []
+    ends = {end: name for end, name, _ in job["shards"]}
     for name, title, head, text, verbatim, have, current, before, after in job["items"]:
         path, deps = os.path.join(SITE_DIR, name), None
         body = _published_text(path, *have) if have else None
@@ -4113,9 +4220,11 @@ def _render_site_job(job, ids):
         rows.append(None if current else [
             len(body.encode("utf-8")),
             _publish(path, page(title, head + body)), deps])
-    return {"rows": rows, "shard": _publish(
-        os.path.join(SITE_DIR, job["shard"]), "{" + ",".join(shard) + "}")
-        if shard else None}
+        if len(rows) in ends:
+            shards.append(_publish(os.path.join(SITE_DIR, ends[len(rows)]),
+                                   "{" + ",".join(shard) + "}"))
+            shard = []
+    return {"rows": rows, "shards": shards}
 
 
 # The worker is this file, run as source from wherever it is and whatever it
@@ -4238,7 +4347,8 @@ class _SiteRenderer:
                     busy.unregister(key.fileobj)
                     try:
                         result = json.loads(worker.stdout.readline())
-                        if len(result["rows"]) != len(job["items"]):
+                        if (len(result["rows"]) != len(job["items"]) or
+                                len(result["shards"]) != len(job["shards"])):
                             raise ValueError("not an answer to this job")
                     except (OSError, ValueError, TypeError, LookupError):
                         self._drop(worker)
@@ -4350,6 +4460,24 @@ class _SiteBuild:
         return ([name, title, head, text, verbatim, have, current, before, after],
                 digests, 0 if have else len(text))
 
+    def shard_current(self, name, digest):
+        """Is this data file already the one these inputs make?  Then keep it."""
+        old = self.old["shards"].get(name)
+        if not old or old != [digest, self.files.get(name)]:
+            return False
+        self.new["shards"][name] = old
+        return True
+
+    def sweep(self):
+        """Remove data files of an earlier layout or a larger graph."""
+        for name in self.files:
+            if (name.startswith(("data/details-", "data/search"))
+                    and name.endswith(".json") and name not in self.new["shards"]):
+                try:
+                    os.unlink(os.path.join(SITE_DIR, name))
+                except OSError:
+                    pass
+
     def keep(self, name):
         row = self.new["pages"][name] = self.old["pages"][name]
         return row
@@ -4358,8 +4486,8 @@ class _SiteBuild:
         """Run the jobs, yielding the record of every page as it is current
         again."""
         for job, result in self.renderer.run(jobs):
-            if job["shard"]:
-                self.new["shards"][job["shard"]] = [job["digest"], result["shard"]]
+            for (_, name, digest), sig in zip(job["shards"], result["shards"]):
+                self.new["shards"][name] = [digest, sig]
             for item, digests, row in zip(job["items"], job["digests"],
                                           result["rows"]):
                 name = item[0]
@@ -4415,10 +4543,10 @@ def write_file_pages(build, web, ref, referenced):
             digests.append(digest)
             size += cost
             if size > 400_000 or len(items) >= 100:
-                yield {"items": items, "digests": digests, "shard": None}
+                yield {"items": items, "digests": digests, "shards": []}
                 items, digests, size = [], [], 0
         if items:
-            yield {"items": items, "digests": digests, "shard": None}
+            yield {"items": items, "digests": digests, "shards": []}
 
     while True:
         todo = sorted(referenced - seen)
@@ -4434,7 +4562,7 @@ def write_file_pages(build, web, ref, referenced):
         if late:
             for row in build.render([{"items": [item for item, _ in late],
                                       "digests": [digest for _, digest in late],
-                                      "shard": None}]):
+                                      "shards": []}]):
                 referenced.update(row[P_FILES])
     dropped = len(referenced) - written
     if dropped > 0:
@@ -4446,8 +4574,22 @@ def write_file_pages(build, web, ref, referenced):
 
 
 
-def _shard_of(nid):
-    return nid[0] if nid and nid[0].isalnum() else "_"
+def data_shards(count):
+    """(statement shards, search shards) for a graph of this many nodes.
+
+    An id's shard is its CRC-32 modulo the count, not its first letter: ids
+    share prefixes, and one letter's shard was tens of megabytes to open one
+    panel.  Powers of two, so a shard holds 16-32 statements at any size and
+    the files move only when the graph doubles."""
+    shards = 1
+    while shards * 32 < count:
+        shards *= 2
+    return shards, max(1, shards // 16)
+
+
+def _shard_of(nid, count):
+    import zlib
+    return zlib.crc32(nid.encode("utf-8")) % count
 
 
 def _node_heads(graph, locks, web, ref):
@@ -4519,7 +4661,8 @@ def write_node_pages(build, graph, locks, web, ref):
     """Write every node's page and the data shards the graph page fetches
     statements from.  Returns the repository files those pages link to."""
     FILE_PROBES.clear()
-    items, sizes, inputs = {}, {}, {}
+    details, texts = data_shards(len(graph.nodes))
+    items, sizes, inputs, reachable = {}, {}, {}, set()
     dumps = json.JSONEncoder(separators=(",", ":")).encode
     for nid, head, arts in _node_heads(graph, locks, web, ref):
         n = graph.nodes[nid]
@@ -4529,38 +4672,61 @@ def write_node_pages(build, graph, locks, web, ref):
             before, after = (f'{dumps(nid)}:{{"reasons":{dumps(list(n.status_reasons))},'
                              f'"arts":{dumps(arts)},"html":', "}")
         else:
-            before = after = None   # its panel is unreachable
+            before = after = None   # nothing on the graph page opens it
         item, digests, sizes[nid] = build.item(
             f"{nid}.html", nid, head, n.body, False, before, after)
         items[nid] = item, digests
-        inputs[nid] = f"{before}{digests[P_TEXT]}{after}"
+        if before is not None:
+            reachable.add(nid)
+            inputs[nid] = f"{before}{digests[P_TEXT]}{after}"
     referenced = {path for path, has in FILE_PROBES.items() if has}
-    shards = {}
+    shards, corpus = {}, {}
     for nid in (*graph.claims, *graph.routes):
-        key = None if items[nid][0][7] is None else _shard_of(nid)
+        key = _shard_of(nid, details) if nid in reachable else None
         shards.setdefault(key, []).append(nid)
-    jobs = []
-    for key, members in shards.items():
-        name = f"data/details-{key}.json" if key else None
-        digest = _digest("\n".join(inputs[nid] for nid in members)) if key else None
+        if key is not None:
+            corpus.setdefault(key % texts, []).append(nid)
+    _write_search_shards(build, graph, corpus,
+                         {nid: items[nid][1][P_TEXT] for nid in items})
+    jobs, job, size = [], None, 0
+    for key in sorted(shards, key=lambda k: -1 if k is None else k):
+        members = shards[key]
+        name = None if key is None else f"data/details-{key}.json"
+        digest = name and _digest("\n".join(inputs[nid] for nid in members))
         if all(items[nid][0][I_CURRENT] for nid in members) and (
-                not key or (name in build.files and build.old["shards"].get(name)
-                            == [digest, build.files[name]])):
+                not name or build.shard_current(name, digest)):
             for nid in members:
                 referenced.update(build.keep(f"{nid}.html")[P_FILES])
-            if key:
-                build.new["shards"][name] = build.old["shards"][name]
             continue
-        jobs.append((sum(sizes[nid] for nid in members), len(jobs), {
-            "items": [items[nid][0] for nid in members],
-            "digests": [items[nid][1] for nid in members],
-            "shard": name, "digest": digest}))
-    # biggest first, so no worker is left alone with a long one at the end
-    jobs.sort(key=lambda j: (-j[0], j[1]))
-    build.renderer.start(site_workers(sum(size for size, _, _ in jobs)))
-    for row in build.render(job for _, _, job in jobs):
+        # jobs of a few tenths of a second: long enough to be worth handing
+        # over, short enough that no worker is left with a big one at the end
+        if job is None or size > 200_000:
+            job, size = {"items": [], "digests": [], "shards": []}, 0
+            jobs.append(job)
+        for nid in members:
+            job["items"].append(items[nid][0])
+            job["digests"].append(items[nid][1])
+            size += sizes[nid]
+        if name:
+            job["shards"].append([len(job["items"]), name, digest])
+    build.renderer.start(site_workers(sum(sizes[item[1]] for job in jobs
+                                          for item in job["items"])))
+    for row in build.render(jobs):
         referenced.update(row[P_FILES])
     return referenced
+
+
+def _write_search_shards(build, graph, corpus, digests):
+    """The statements as the palette searches them: {id: text} per shard."""
+    for key, members in corpus.items():
+        name = f"data/search-{key}.json"
+        digest = _digest(" ".join(f"{nid} {digests[nid]}" for nid in members))
+        if build.shard_current(name, digest):
+            continue
+        build.new["shards"][name] = [digest, _publish(
+            os.path.join(SITE_DIR, name), json.dumps(
+                {nid: " ".join(graph.nodes[nid].body.split()) for nid in members},
+                separators=(",", ":")))]
 
 
 def generate_site(graph, locks):
@@ -4574,6 +4740,7 @@ def generate_site(graph, locks):
         _write_index(build, graph, locks)
         referenced = write_node_pages(build, graph, locks, web, ref)
         write_file_pages(build, web, ref, referenced)
+        build.sweep()
     finally:
         build.renderer.close()
     if build.new != build.old:
@@ -4582,62 +4749,47 @@ def generate_site(graph, locks):
 
 
 def _write_index(build, graph, locks):
-    """index.html, the graph at full viewport, with its search index, and
-    nodes.html, the plain listing."""
+    """index.html, the graph at full viewport, and nodes.html, the listing."""
     depths = goal_depths(graph)
-    data = {"claims": [], "links": [], "junctions": [], "dead": [], "affinity": [],
-            "routes": {}, "maxDepth": max(depths.values(), default=0)}
-    search_rows = []
+    details, texts = data_shards(len(graph.nodes))
+    data = {"claims": [], "routes": [], "affinity": [], "shards": details,
+            "texts": texts, "maxDepth": max(depths.values(), default=0)}
     display_frontier = set(actionable_frontier(graph))
+    number = {}     # claims refer to each other by position: ids are long
+
+    def told(record, **optional):
+        """The record with those optional fields that say something; the
+        page's unpack() supplies the rest."""
+        record.update((k, v) for k, v in optional.items() if v)
+        return record
+
     for cid, c in graph.claims.items():
-        data["claims"].append({
-            "id": cid, "status": c.status, "root": bool(c.meta.get("root")),
-            "goal": bool(c.meta.get("goal")),
-            "title": c.title, "impact": graph.claim_impact.get(cid, 0),
-            "frontier": cid in display_frontier,
-            "depth": depths.get(cid),
-            "lock": fmt_remaining(locks[cid]) if cid in locks else None,
-            "via": graph.provenance.get(cid),
-            "refuted_by": graph.refuted_by.get(cid, []),
-            "refuters": c.get_list("refuted_by"),
-            "into": graph.routes_into.get(cid, []),
-            "needs": graph.required_by.get(cid, []),
-            "kills": [r for r in c.get_list("invalidates") if r in graph.routes]})
-        search_rows.append({
-            "id": cid, "kind": "claim", "status": c.status,
-            "goal": bool(c.meta.get("goal")), "title": c.title,
-            "text": " ".join(c.body.split()),
-        })
+        number[cid] = len(number)
+        data["claims"].append(told(
+            {"id": cid, "status": c.status, "title": c.title,
+             "depth": depths.get(cid)},
+            root=bool(c.meta.get("root")), goal=bool(c.meta.get("goal")),
+            impact=graph.claim_impact.get(cid, 0),
+            frontier=cid in display_frontier,
+            lock=fmt_remaining(locks[cid]) if cid in locks else None,
+            via=graph.provenance.get(cid),
+            refuted_by=graph.refuted_by.get(cid, []),
+            refuters=c.get_list("refuted_by"),
+            kills=[r for r in c.get_list("invalidates") if r in graph.routes]))
     touched = recent_touch_stamps(graph)
     for rid, r in graph.routes.items():
         tgt = r.meta.get("target")
         if tgt not in graph.claims:
             continue
-        reqs = [q for q in r.get_list("requires") if q in graph.claims]
-        dead = r.status == "INVALIDATED"
-        killers = graph.invalidated_by.get(rid, [])
         # every route is panel-renderable by id, whether it draws as an edge,
         # a junction or a stub
-        data["routes"][rid] = {
-            "title": r.title, "target": tgt, "requires": reqs, "dead": dead,
-            "killers": killers, "status": r.status,
-            "touched": touched.get(rid),
-            "blocked": list(getattr(r, "blocked_on", []) or [])}
-        search_rows.append({
-            "id": rid, "kind": "route", "status": r.status,
-            "goal": False, "title": r.title,
-            "text": " ".join(r.body.split()),
-        })
-        if not reqs:
-            if dead:
-                data["dead"].append({"route": rid, "target": tgt,
-                                     "title": r.title, "killers": killers})
-            continue  # live direct proofs render as the claim's fill
-        rec = {"route": rid, "target": tgt, "title": r.title, "dead": dead}
-        if len(reqs) == 1:
-            data["links"].append({**rec, "source": reqs[0]})
-        else:
-            data["junctions"].append({**rec, "requires": reqs})
+        data["routes"].append(told(
+            {"id": rid, "title": r.title, "target": number[tgt],
+             "requires": [number[q] for q in r.get_list("requires") if q in number],
+             "status": r.status},
+            killers=graph.invalidated_by.get(rid, []), touched=touched.get(rid),
+            blocked=[number[q] for q in getattr(r, "blocked_on", None) or []
+                     if q in number]))
     # semantic affinity: TF-IDF cosine over statements -> invisible
     # attraction links, so conceptually close claims sit close on screen
     titles = _digest(json.dumps([(cid, c.title) for cid, c in graph.claims.items()]))
@@ -4656,14 +4808,12 @@ def _write_index(build, graph, locks):
                      .replace("__SANS__", SANS).replace("__MONO__", MONO)
                      .replace("__SEARCH_JS__", SEARCH_JS)
                      .replace("__DATA__", json.dumps(
-                         data, separators=(",", ":")).replace("</", "<\\/"))
+                         data, separators=(",", ":")).replace("<", "\\u003c"))
                      .replace("__STATS__", html.escape(stats))
                      .replace("__TITLE__", html.escape(SITE_TITLE)))
     # a node may be called `index` or `nodes`, and then the page is the node's
     if "index" not in graph.nodes:
         _publish(os.path.join(SITE_DIR, "index.html"), idx)
-    _publish(os.path.join(SITE_DIR, "data", "search.json"),
-             json.dumps(search_rows, separators=(",", ":")))
     # secondary: plain listing
     B = ["<h1>All nodes</h1>",
          "<table><tr><th>id</th><th>kind</th><th>status</th><th>title</th></tr>"]

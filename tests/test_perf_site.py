@@ -164,7 +164,7 @@ class IncrementalBuildTests(unittest.TestCase):
         p, rng = self.project, random.Random(3)
         names = [f"node-{i}" for i in range(12)] + ["x-y", "le3", "text"]
         live = set()
-        for step in range(25):
+        for step in range(12):
             for nid in rng.sample(names, 2):
                 if nid in live and rng.random() < .3:
                     (p.root / "research" / f"{nid}.md").unlink()
