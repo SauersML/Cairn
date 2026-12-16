@@ -236,8 +236,8 @@ class IncrementalTests(Project):
         self.check_same()
         write(self.root, "numbered", title="7")      # parsed as an int
         write(self.root, "listed", title="[a, b]")
-        self.assertEqual(self.check_same().nodes["numbered"].title, 7)
-        self.assertEqual(self.check_same().nodes["listed"].title, ["a", "b"])
+        self.assertEqual(self.check_same().nodes["numbered"].title, "7")
+        self.assertEqual(self.check_same().nodes["listed"].title, "['a', 'b']")
         for name in ("README.md", "FRONTIER.md", "left.md.swp", "x.txt"):
             (self.root / "research" / name).write_text("not a node")
             self.assertTrue(self.check_same().cache_hit, name)

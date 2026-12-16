@@ -535,7 +535,7 @@ class Node:
         self.relpath = _relpath(path, relroot)
         self.id = meta.get("id")
         self.kind = kind
-        self.title = meta.get("title") or "(untitled)"
+        self.title = str(meta.get("title") or "(untitled)")
         self.status = None       # status_reasons, blocked_on: __getattr__
         self.reachable = False
         self.sig = None      # (name, mtime_ns, size, ino) of the file read
@@ -4115,7 +4115,7 @@ def context_packet(graph, nid, locks, budget_tokens=8000):
                 dead.append(f"{rid}: {'; '.join(r.status_reasons)}")
         sec("NEARBY FAILED SPACE (do not redo)", dead)
     else:
-        tgt = n.meta.get("target")
+        tgt = graph.route_target[nid]
         body = [f"target {tgt} [{graph.claims[tgt].status}]"] if tgt in graph.claims else []
         body += [f"requires {q} [{graph.claims[q].status}]"
                  for q in n.get_list("requires") if q in graph.claims]
@@ -4123,7 +4123,7 @@ def context_packet(graph, nid, locks, budget_tokens=8000):
         if n.status == "INVALIDATED":
             sec("INVALIDATED", n.status_reasons)
 
-    files = [n.relpath] + [p for p in n.get_list("artifacts")]
+    files = [n.relpath] + [str(p) for p in n.get_list("artifacts")]
     if n.kind == "claim":
         files += [graph.routes[rid].relpath for rid in graph.routes_into.get(nid, [])
                   if graph.routes[rid].status != "INVALIDATED"]
@@ -7182,7 +7182,7 @@ def _node_heads(graph, locks, web, ref):
                              f"<span class='muted'>{html.escape(str(why))}</span></li>")
                 B.append("</ul>")
         else:
-            rel("Target", [n.meta.get("target")])
+            rel("Target", [graph.route_target[nid]])
             rel("Requires", n.get_list("requires"))
             rel("Invalidated by", graph.invalidated_by.get(nid, []))
         arts = artifact_links(n.get_list("artifacts"), web, ref)
@@ -7210,7 +7210,7 @@ def write_node_pages(build, graph, locks, web, ref):
         n = graph.nodes[nid]
         if n.kind == "claim":
             before, after = f'{dumps(nid)}:{{"html":', f',"arts":{dumps(arts)}}}'
-        elif n.meta.get("target") in graph.claims:
+        elif graph.route_target[nid] in graph.claims:
             before, after = (f'{dumps(nid)}:{{"reasons":{dumps(list(n.status_reasons))},'
                              f'"arts":{dumps(arts)},"html":', "}")
         else:
@@ -7320,7 +7320,7 @@ def _write_index(build, graph, locks):
             kills=[r for r in c.get_list("invalidates") if r in graph.routes]))
     touched = recent_touch_stamps(graph)
     for rid, r in graph.routes.items():
-        tgt = r.meta.get("target")
+        tgt = graph.route_target[rid]
         if tgt not in graph.claims:
             continue
         # every route is panel-renderable by id, whether it draws as an edge,
@@ -8671,7 +8671,7 @@ def cmd_why(args):
     if n.kind == "route":
         reqs = n.get_list("requires")
         L.append(f"{args.id} [{n.status}] route — {n.title}")
-        L.append(f"  {' AND '.join(reqs) if reqs else '(direct proof)'} "
+        L.append(f"  {' AND '.join(map(str, reqs)) if reqs else '(direct proof)'} "
                  f"=> {n.meta.get('target')}")
         L += ["  " + r for r in n.status_reasons]
     else:

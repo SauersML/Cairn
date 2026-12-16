@@ -1,7 +1,10 @@
 """A route whose file has an error stays visible and never counts as a proof."""
+import contextlib
 import importlib.util
+import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -201,6 +204,27 @@ class RouteSchemaTests(unittest.TestCase):
             graph, _ = self.cairn.compile_graph()
         self.assertTrue(graph.cache_hit)
         self.assertEqual(self.summary(fresh), self.summary(graph))
+
+    def test_commands_survive_every_malformed_route(self):
+        commands = [["status"], ["frontier", "--json"], ["check", "--json"], ["preview"],
+                    ["search", "Proposed proof"], ["site"]]
+        commands += [[c, i] for i in ("bad-proof", "target-claim", "known-claim")
+                     for c in ("why", "context", "impact") if (c, i) != ("impact", "bad-proof")]
+        cairn = self.cairn
+        for name, (old, new) in CASES.items():
+            self.write("bad-proof", GOOD.replace(old, new))
+            for argv in commands:
+                with self.subTest(name, command=argv), \
+                        contextlib.redirect_stdout(io.StringIO()) as out, \
+                        contextlib.redirect_stderr(io.StringIO()), \
+                        mock.patch.object(sys, "argv", ["cairn", *argv]):
+                    try:
+                        code = cairn.main()
+                    except SystemExit as e:
+                        code = e.code
+                    self.assertIn(code, (None, 0, 2, 4), out.getvalue())
+                    if argv == ["why", "bad-proof"]:
+                        self.assertIn("schema-invalid route: ", out.getvalue())
 
     def test_a_restatement_is_reported_only_for_a_route_that_counts(self):
         title = "title: Every amenable group has a sofic approximation of rank"
