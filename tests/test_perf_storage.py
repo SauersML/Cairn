@@ -620,6 +620,48 @@ class CloneTests(Project):
         # and the checkout it happened in is none the worse
         self.assertEqual(self.answer(self.start(first)), 0)
 
+    def test_one_search_for_duplicates_serves_all_with_the_same_claims(self):
+        first, second = self.fleet(2)
+        worked = []
+
+        def ask(root, state=None):
+            cairn = load_cairn(root, state or self.shared)
+            cairn.TEXT_SCAN = 3
+            graph, whole = cairn.compile_graph(use_cache=False)[0], cairn.duplicate_findings
+            with mock.patch.object(cairn, "duplicate_findings",
+                                   lambda *a, **k: worked.append(1) or whole(*a, **k)):
+                found = cairn.all_duplicates(graph)
+            self.assertEqual(whole(graph), found)
+            n, worked[:] = len(worked), []
+            return n, found
+        for root in (first, second):
+            for name in ("c1", "c2"):
+                write(root, name, body="The same words here.", title="sofic group bound")
+        n, found = ask(first)
+        self.assertEqual((1, 1), (n, len(found)))       # not committed, and shared
+        self.assertEqual((0, found), ask(second))
+        write(second, "c2", body="Something else.", title="sofic group bound")
+        n, other = ask(second)
+        self.assertEqual(1, n)
+        self.assertNotEqual(found, other)
+        write(second, "c2", body="The same words here.", title="sofic group bound",
+              distinct_from="\n  c1: it is not that")
+        self.assertEqual((1, []), ask(second))
+        self.assertEqual(found, ask(first)[1])
+        self.assertEqual(0, ask(first)[0])
+        # damaged, or nowhere to write it: worked out again, never wrong
+        result = '["c1", "c2", 1.0]'
+        self.assertTrue(any(result in path.read_text() for path in
+                            self.shared.glob("graph/*/text-duplicates-*.json")))
+        for path in self.shared.glob("graph/*/text-duplicates-*.json"):
+            text = path.read_text()
+            path.write_text(text.replace(", 1.0]", ", 0.5]"))
+        self.assertEqual((1, found), ask(first))
+        for path in self.shared.glob("graph/*/text-duplicates-*.json"):
+            path.write_text(path.read_text()[:40])
+        with mock.patch("os.replace", side_effect=OSError(30, "Read-only")):
+            self.assertEqual((1, found), ask(first))
+
     def test_checkouts_share_the_text_indexes_of_what_is_committed(self):
         first, second = self.fleet(2)
         write(second, "c3", body="Only here: zebra stripes.")

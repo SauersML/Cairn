@@ -6,6 +6,7 @@ import io
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -428,12 +429,14 @@ class RepositoryTests(unittest.TestCase):
                 said, n = check()
                 self.assertEqual(10, n)
                 self.assertIn("... and 2 more new open claim(s) were not compared", said)
-                self.assertEqual(12, said.count("parks a hole"))
+                self.assertEqual(10, said.count("parks a hole"))
+                self.assertIn("... and 2 more warning(s): 2 parked", said)
                 holes(start + 12, start + 400)
                 said, n = check()
                 self.assertEqual(0, n)
                 self.assertIn("so 400 new open claim(s) were not compared", said)
-                self.assertEqual(400, said.count("parks a hole"))
+                self.assertEqual(10, said.count("parks a hole"))
+                self.assertIn("390 parked", said)
                 payload = json.loads(check("--json")[0])
                 self.assertEqual(([], 400), (payload["compose_hints"],
                                              payload["compose_hints_omitted"]))
@@ -442,6 +445,76 @@ class RepositoryTests(unittest.TestCase):
                 self.assertEqual(400, n)
                 self.assertEqual(0, json.loads(payload)["compose_hints_omitted"])
 
+
+    def test_warnings_come_ten_of_a_kind_the_changed_pages_first(self):
+        self.claim("goal", "root: true\n")
+        self.route("goal-proof", "goal")
+        titles = ("sofic amenable group bound", "trace kernel spectrum lemma",
+                  "expander matching median graph")
+        for i in range(24):         # three families of 8, 28 pairs in each
+            self.claim(f"twin{i:02}", "root: true\n", titles[i % 3])
+        self.git("init", "-q")
+        self.commit()
+        self.claim("twin23", "root: true\n", titles[2], "Edited.")
+        cairn = load_cairn(self.root)
+
+        def check(*options):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = cairn.cmd_check(cairn._plain_args(["check", *options]))
+            return code, out.getvalue(), err.getvalue()
+        code, _, said = check()
+        self.assertEqual(cairn.EXIT_OK, code)
+        pairs = [line for line in said.splitlines() if "possible duplicate" in line]
+        self.assertEqual(10, len(pairs))
+        self.assertEqual([True] * 7 + [False] * 3, ["twin23" in line for line in pairs])
+        self.assertIn("... and 74 more warning(s): 74 duplicate "
+                      "(`cairn check --json` lists all)", said)
+        # nothing is held back from a program, nor of what makes a check fail
+        every = json.loads(check("--json")[1])["findings"]
+        self.assertEqual(84, sum(f["rule"] == "duplicate" for f in every))
+        for option, n in (("--strict", 84), ("--changed", 7)):
+            code, _, said = check(option)
+            self.assertNotEqual(cairn.EXIT_OK, code)
+            self.assertEqual(n, said.count("possible duplicate"))
+            self.assertNotIn("more warning(s)", said)
+
+    def test_frontier_prints_the_best_holes_and_counts_the_others(self):
+        self.claim("goal", "root: true\ngoal: true\n")
+        holes = [f"hole{i:02}" for i in range(25)]
+        self.route("goal-proof", "goal", *holes)
+        for i in range(23):
+            self.claim(f"far{i:02}", "root: true\n")
+        for hole in holes:
+            self.claim(hole)
+        cairn = load_cairn(self.root)
+
+        def ask(*options):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                cairn.cmd_frontier(cairn._plain_args(["frontier", *options]))
+            return out.getvalue()
+
+        def listed(text):
+            return (sum(f"{h} " in text or f"{h}\n" in text for h in holes),
+                    sum(f"far{i:02}" in text for i in range(23)))
+        whole = ask("--limit", "0")
+        self.assertEqual((25, 23), listed(whole))
+        self.assertNotIn("more, ranked lower", whole)
+        short = ask()
+        self.assertIn("... and 5 more, ranked lower (`cairn frontier --goal goal "
+                      "--limit 0` lists all)", short)
+        self.assertIn("... and 3 more, ranked lower (`cairn frontier --limit 0`", short)
+        self.assertEqual((20, 20), listed(short))
+        self.assertIn("... and 45 more", ask("--flat", "--limit", "3"))
+        # the short answer is the head of the long one, line by line
+        lines = iter(whole.splitlines())
+        self.assertTrue(all(line in lines for line in short.splitlines()
+                            if not line.startswith("  ... and ")))
+        for options in (("--json",), ("--json", "--limit", "3")):
+            got = json.loads(ask(*options))
+            self.assertEqual((48, 25, 23), (len(got["frontier"]), len(
+                got["goals"][0]["holes"]), len(got["elsewhere"])))
 
     def test_check_says_what_an_error_in_a_route_file_costs(self):
         self.claim("goal", "root: true\n")
@@ -472,7 +545,7 @@ class RepositoryTests(unittest.TestCase):
         self.claim("one", f"root: true\nartifacts: [{old}:research/one.md]\n")
         self.commit()
         with tempfile.TemporaryDirectory() as tmp:
-            for depth, want in (([], []), (["--depth", "1"], ["not in this clone"])):
+            for depth, want in (([], []), (["--depth", "1"], ["not checkable here"])):
                 copy = os.path.join(os.path.realpath(tmp), f"copy{len(depth)}")
                 self.git("clone", "-q", *depth, "file://" + str(self.root), copy)
                 cairn = load_cairn(Path(copy))
@@ -480,6 +553,96 @@ class RepositoryTests(unittest.TestCase):
                 self.assertEqual(len(want), len(errors))
                 for text, error in zip(want, errors):
                     self.assertIn(text, error[2])
+
+
+    def test_a_shallow_clone_never_calls_a_settled_claim_open(self):
+        """The proof does not count there, and nobody is sent to prove it again."""
+        self.git("init", "-q")
+        self.git("config", "uploadpack.allowAnySHA1InWant", "true")
+        (self.root / "old.txt").write_text("a computation\n")
+        self.claim("settled", "root: true\ngoal: true\n")
+        self.commit()
+        sha = self.git("rev-parse", "HEAD").strip()
+        (self.root / "old.txt").unlink()
+
+        def pages(pin):
+            self.node("settled-proof", "kind: route\ntitle: a route\ntarget: settled\n"
+                                       f"requires: []\nartifacts: [{pin}]\n")
+            self.claim("after", "root: true\n")
+            self.route("after-proof", "after", "settled")
+            self.claim("really-open", "root: true\n", title="zebra stripes")
+            self.commit()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+
+        def clone(name):
+            copy = Path(os.path.realpath(tmp.name)) / name
+            self.git("clone", "-q", "--depth", "1", "file://" + str(self.root), str(copy))
+            return copy
+
+        def run(copy, *argv):
+            cairn, out, err = load_cairn(copy), io.StringIO(), io.StringIO()
+            command = getattr(cairn, "cmd_" + argv[0])
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    code = command(cairn._plain_args(list(argv)))
+                except SystemExit as e:
+                    code = str(e)
+            return code, out.getvalue(), err.getvalue()
+
+        pages(f"{sha}:old.txt")
+        copy = clone("full-name")
+        code, _, err = run(copy, "check")
+        self.assertNotEqual(0, code)                    # as strict as anywhere
+        self.assertEqual(1, err.count("ERROR"), err)
+        self.assertIn("1 route(s) and 0 claim page(s) cannot be checked", err)
+        self.assertNotIn("switches the route off", err)
+        for again in range(2):                          # compiled, then from the cache
+            _, out, err = run(copy, "status")
+            self.assertEqual(1, err.count("ERROR"), err)
+            self.assertIn("2 claim(s) not checkable in this shallow clone, so not known "
+                          "to be open: after, settled\n", out)
+            self.assertIn("  settled [NOT CHECKABLE HERE]", out)
+            self.assertIn("(0 established", out)
+        for nid in ("settled", "after"):
+            code, out, _ = run(copy, "why", nid)
+            self.assertTrue(out.startswith(f"{nid} [NOT CHECKABLE HERE] — "), out)
+            self.assertNotIn("frontier hole", out)
+            self.assertIn("so it may well be settled", run(copy, "lock", nid)[0])
+        self.assertTrue(run(copy, "why", "really-open")[1].startswith("really-open [OPEN]"))
+        self.assertIn("[claim/NOT CHECKABLE HERE]", run(copy, "search", "settled")[1])
+        self.assertIn("[claim/OPEN]", run(copy, "search", "zebra")[1])
+        packet = run(copy, "context", "settled")[1]
+        self.assertIn("STATUS: NOT CHECKABLE HERE", packet)
+        self.assertNotIn("NEARBY FAILED SPACE", packet)
+        got = json.loads(run(copy, "status", "--json")[1])
+        self.assertEqual((["after", "settled"], 0), (got["not_checkable_here"],
+                                                     got["established"]))
+
+        # the command it prints is the one that helps
+        command = re.search(r"`(git fetch [^`]*)`", err)[1].split()
+        self.assertEqual(["git", "fetch", "--depth", "1", "origin", sha], command)
+        subprocess.run([*command[:1], "-C", str(copy), *command[1:]], check=True,
+                       capture_output=True)
+        _, out, err = run(copy, "status")
+        self.assertEqual("", err)
+        self.assertIn("(2 established", out)
+        self.assertNotIn("not checkable", out)
+
+        # an abbreviated name cannot be fetched by itself, so do not say so
+        pages(f"{sha[:9]}:old.txt")
+        copy = clone("short-name")
+        err = run(copy, "status")[2]
+        self.assertIn("`git fetch --unshallow` fetches them", err)
+        self.assertIn(f"these are abbreviated: {sha[:9]}\n", err)
+        self.git("-C", str(copy), "fetch", "-q", "--unshallow")
+        self.assertIn("(2 established", run(copy, "status")[1])
+
+        # a commit that is there, without the file: an error of the page itself
+        pages("HEAD:never.txt")
+        err = run(clone("wrong"), "status")[2]
+        self.assertIn("artifact not found: HEAD:never.txt", err)
+        self.assertNotIn("shallow", err)
 
 
 class SourceTests(unittest.TestCase):

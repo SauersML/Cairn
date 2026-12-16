@@ -227,6 +227,7 @@ class FrontierAndLockTests(Project):
         r = run_cli(self.root, "lock", "side-leaf", "--ttl", "5m")
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         self.assertEqual(run_cli(self.root, "unlock", "side-leaf").returncode, 0)
+        self.assertIn("no other hole is claimed", r.stdout)
         r = run_cli(self.root, "lock", "side-via-leaf")
         self.assertEqual(r.returncode, 1)
         self.assertIn("route", r.stderr)

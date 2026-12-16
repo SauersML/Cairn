@@ -148,7 +148,8 @@ and `research/FRONTIER.md` (human dashboard, regenerated every run).
 Parsed files and the solved graph are cached in `.cairn/cache/`: `nodes.idx`
 is the index every command reads, `nodes-*.dat` the log of parsed files behind
 it. Any command brings the cache up to date, reading only the files that
-changed; `check` lints and solves afresh every time. A new clone or worktree
+changed; `check` lints and solves afresh every time, and only the search for
+duplicates among all claims is taken from whoever had the same claims before. A new clone or worktree
 starts from what another one has parsed and indexed for search, matched by git
 blob and Cairn version (kept in the program's state directory). When several
 start at once, one does the work and the others wait for it: they say so, they
@@ -165,12 +166,12 @@ Read-only over canonical files and deliberately small — twelve commands:
 | `check` · `build` | compile + lint + duplicate detection; refresh `FRONTIER.md`. `--changed`: duplicates are errors for files changed vs HEAD · `--strict`: fail on warnings · `--json`: all findings and inactive lanes · `--all-hints`: name similar established claims for every new open claim, not just the first ten (slow) |
 | `preview` | derived-state delta of the working tree vs HEAD, *before* you commit |
 | `status` | one screen: counts, goals, goal-cone frontier, active locks |
-| `frontier` | open holes **grouped by the goals they serve**, necessity first, with the path each hole unblocks. `--goal <id>`: one cone (works for any claim, not just goals) · `--flat`: ungrouped impact-ranked list |
+| `frontier` | open holes **grouped by the goals they serve**, necessity first, with the path each hole unblocks. `--goal <id>`: one cone (works for any claim, not just goals) · `--flat`: ungrouped impact-ranked list · the first 20 holes of each list, `--limit N` for more, `--limit 0` for all |
 | `why <id>` | established → the derivation tree; open → the live decomposition tree, why it matters, and what's waiting on it |
 | `context <id>` | bounded packet for one node: statement, derivation, routes in/out, reusable established claims, nearby failed space (`--budget` tokens) |
 | `search <q>…` · `relevant` | lexical search over the graph, each hit tagged with its **compiled status** (`--notes` to include notes/); pass several queries to sweep them in one pass; `--similar` ranks by similarity to an id or text |
 | `impact <id>` | full counterfactual delta if this claim were established: claims gained/retracted and routes closed/reactivated |
-| `lock <id> --ttl 45m` | claim a hole (advisory, identity-free); every reply lists the full active-lock roster |
+| `lock <id> --ttl 45m` | claim a hole (advisory, identity-free); every reply says how many other holes are claimed (`status` names them) |
 | `unlock <id>` | release a claim |
 | `site` | static HTML site into `.cairn/site/` (`--serve` to preview). Optional files beside `cairn.py` join every page: `math_macros.js` (sets `window.CAIRN_MATH_MACROS` for KaTeX), `math_explainer.js` and `math_explainer.css` |
 | `telemetry` | usage summary with p50/p90/p99 wall time, CPU, peak RSS, cache hit rates, compiler phases, lint rules, and originating checkout |
@@ -194,9 +195,11 @@ each trace to a real agent session:
 - **Line 1 of `why` is always `<id> [STATUS] — …`.** Agents pipe
   through `head -1`; a bare header line teaches them nothing.
 - **Query commands collapse graph warnings to one stderr line**;
-  `check` prints them all, with reconnect hints. Re-printing nine
+  `check` prints ten of each kind, those about changed pages first, then
+  how many more there are, with reconnect hints. Re-printing nine
   warnings before every command trains agents into `2>/dev/null` —
-  which then swallows real errors too.
+  which then swallows real errors too. Whatever makes a check fail is
+  always printed in full, and `check --json` lists everything.
 - **The log has to answer the question it provokes.** A real program's
   telemetry said `check --changed` failed 64% of the time and could not
   say why, because rows recorded an exit code and nothing else. Every
@@ -497,6 +500,16 @@ smoke test.)
   restricted YAML frontmatter, JSON out).
 
 ## Changes
+
+**2.15.0** — a shallow clone says what it cannot check. An artifact pinned to a
+commit that the clone lacks still switches its route off, everywhere alike, but
+one line names the `git fetch` that helps, the claims behind it read `NOT
+CHECKABLE HERE` instead of `OPEN`, and `lock` refuses them. `check` answers in a page: ten warnings of each kind, those about
+the pages you changed first, then the number of the others. A full `check` takes
+the search for duplicates from the first process that did it for the same
+claims, in this checkout or another. `frontier` prints the best 20 holes of each
+list and counts the others; `lock` counts the other claimed holes instead of
+naming them all. `--json` still holds everything.
 
 **2.14.2** — the first command in a new checkout is cheap: it takes over the
 parses and search indexes of another checkout, and the very first one parses in

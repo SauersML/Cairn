@@ -295,7 +295,7 @@ NON_NODE_FILES = {"README.md", "FRONTIER.md"}
 KINDS = ("claim", "route")
 CACHE_FORMAT = 3
 
-__version__ = "2.14.2"
+__version__ = "2.15.0"
 
 EXIT_OK, EXIT_DUP, EXIT_LEASE, EXIT_INVALID, EXIT_USAGE = 0, 2, 3, 4, 64
 
@@ -765,10 +765,30 @@ def _absent_artifacts(nodes, repo):
              for p in node.get_list("artifacts") if isinstance(p, str)}
     absent = absent_paths(repo, cited)
     # a <rev>:<path> entry pins a file that left the working tree
-    return absent - existing_git_objects(repo, sorted(p for p in absent if ":" in p))
+    absent -= existing_git_objects(repo, sorted(p for p in absent if ":" in p))
+    revs = {p.split(":", 1)[0] for p in absent if ":" in p and "://" not in p} - {""}
+    if revs and _is_shallow(repo):
+        have = existing_git_objects(repo, [f"{rev}^{{commit}}" for rev in sorted(revs)])
+        _LACKING.update(rev for rev in revs if f"{rev}^{{commit}}" not in have)
+    return absent
 
 
 _SHALLOW = {}      # repo -> has it only the latest part of its history?
+_LACKING = set()   # commits that artifacts are pinned to and a shallow clone lacks
+# The finding for such a pin. It is an error like any other, for what is a proof
+# must not depend on how somebody cloned; but it says nothing about the page.
+NOT_HERE = re.compile(r"(\S+): (route|claim) not checkable here: artifact ([^:]+):")
+NOT_CHECKABLE = "NOT CHECKABLE HERE"
+
+
+def fetch_pins(messages):
+    """How to get the commits that these NOT_HERE findings are about."""
+    revs = sorted({NOT_HERE.match(m)[3] for m in messages})
+    short = [rev for rev in revs if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", rev)]
+    if not short:
+        return f"`git fetch --depth 1 origin {' '.join(revs)}` fetches them"
+    return ("`git fetch --unshallow` fetches them; one by one git finds commits only by "
+            f"their full names, and these are abbreviated: {', '.join(short)}")
 
 
 def _is_shallow(repo):
@@ -782,9 +802,9 @@ def _artifact_message(node, p, repo=REPO):
     if "://" in p:
         return (f"{node.relpath}: artifact not found: {p} (artifacts takes "
                 "paths only: put the web address into the text)")
-    if ":" in p and _is_shallow(repo):
-        return (f"{node.relpath}: artifact not in this clone: {p} (it has only "
-                "part of the history: `git fetch --unshallow`)")
+    if p.split(":", 1)[0] in _LACKING and ":" in p:
+        return (f"{node.relpath}: {node.kind} not checkable here: artifact {p} is "
+                "of a commit that this shallow clone does not have")
     return (f"{node.relpath}: artifact not found: {p} "
             "(want a working-tree path or a <rev>:<path> pin)")
 
@@ -1214,29 +1234,47 @@ class Graph:
     def switched_off(self, limit):
         """What the errors in route files cost: ([(route, claims with another
         status than if it counted)] for the first `limit` such routes, the
-        claims for all of them together). None in place of the claims when the
-        file does not say which claims the route leads from and to."""
-        solver, off = self._solver, sorted(self.schema_invalid_routes)
-        number, names = self._claim_no, self._cids
+        claims for all of them together, how many routes). None in place of the
+        claims when the file does not say which the route leads from and to."""
+        off = sorted(set(self.schema_invalid_routes) - self.not_checkable)
+        readable, cost = self._says_what_it_proves, self._if_counted
+        return ([(rid, cost([rid]) if readable(rid) else None) for rid in off[:limit]],
+                cost(filter(readable, off)) if off else [], len(off))
+
+    def _says_what_it_proves(self, rid):
+        return (isinstance(self.routes[rid].meta.get("requires"), list)
+                and isinstance(self.route_target[rid], str)
+                and all(isinstance(q, str) and q in self.claims for q in
+                        [self.route_target[rid], *self.route_requires[rid]]))
+
+    def _if_counted(self, rids):
+        """The claims with another status if these routes had no error."""
+        solver, number, names = self._solver, self._claim_no, self._cids
         est = {number[c] for c in self.established}
         refuted = {number[c] for c in self.refuted}
+        kept = solver.unsound
+        solver.unsound = kept - {self._route_no[rid] for rid in rids}
+        try:
+            est2, refuted2 = solver.solve()[:2]
+        finally:
+            solver.unsound = kept
+        return sorted(names[i] for i in (est ^ est2) | (refuted ^ refuted2))
 
-        def readable(rid):
-            return (isinstance(self.routes[rid].meta.get("requires"), list)
-                    and isinstance(self.route_target[rid], str)
-                    and all(isinstance(q, str) and q in self.claims for q in
-                            [self.route_target[rid], *self.route_requires[rid]]))
+    @property
+    def not_checkable(self):
+        """Routes that are off only because this shallow clone lacks the commits
+        their artifacts are pinned to, and the claims whose status hangs on them."""
+        known = self.__dict__.get("_not_checkable")
+        if known is None:
+            rids = [rid for rid, why in self.schema_invalid_routes.items()
+                    if all(map(NOT_HERE.match, why))]
+            known = self.__dict__["_not_checkable"] = frozenset(rids).union(
+                self._if_counted(filter(self._says_what_it_proves, rids)) if rids else ())
+        return known
 
-        def cost(rids):
-            kept = solver.unsound
-            solver.unsound = kept - {self._route_no[rid] for rid in rids}
-            try:
-                est2, refuted2 = solver.solve()[:2]
-            finally:
-                solver.unsound = kept
-            return sorted(names[i] for i in (est ^ est2) | (refuted ^ refuted2))
-        return ([(rid, cost([rid]) if readable(rid) else None) for rid in off[:limit]],
-                cost(filter(readable, off)))
+    def pins_note(self):
+        return fetch_pins(m for _, rule, m in self.errors
+                          if rule == "artifact" and NOT_HERE.match(m))
 
     def _blocked_on(self, rid):
         return [q for q in self.route_requires[rid] if q not in self.established]
@@ -1428,6 +1466,9 @@ class Graph:
 
     def _derive_rids(self):
         return list(self.routes)
+
+    def _derive_route_no(self):
+        return {rid: i for i, rid in enumerate(self._rids)}
 
     def _derive_claim_no(self):
         return {cid: i for i, cid in enumerate(self._cids)}
@@ -2621,22 +2662,52 @@ def compile_graph(research_dir=RESEARCH_DIR, repo=REPO, use_cache=True,
 LINT_COUNTS = {}  # rule -> times fired this run, for telemetry
 
 
-def report_errors(errors, fail_on_warning=False, brief=False):
+def report_errors(errors, fail_on_warning=False, brief=False, first=None):
     # brief (query commands): errors in full, warnings collapsed to one
     # line. Re-printing every warning on every invocation trains agents
     # to append 2>/dev/null, which then swallows real errors too.
+    # first (check): the ids that changed. Whatever fails is printed in full;
+    # of each kind of warning only the first few, those about a changed page
+    # before the others, and then how many there are.
     n = 0
     warnings = [m for s, _, m in errors if s == "warning"]
     collapse = brief and not fail_on_warning
+    shown, left = {}, {}
+    if first is not None and not fail_on_warning:
+        def foreign(error):
+            head = error[2].split("\n", 1)[0]
+            return error[0] == "warning" and first.isdisjoint(
+                re.findall(r"[A-Za-z0-9][A-Za-z0-9_-]*", head))
+        errors = sorted(errors, key=foreign)
+    lacking = [m for _, rule, m in errors if rule == "artifact" and NOT_HERE.match(m)]
+    if lacking:
+        pages = {NOT_HERE.match(m).group(1, 2) for m in lacking}
+        routes = sum(kind == "route" for _, kind in pages)
+        print(f"ERROR: {routes} route(s) and {len(pages) - routes} claim page(s) cannot be "
+              "checked in this shallow clone: it lacks commits their artifacts are pinned "
+              "to. Such a route does not count here, whatever it is worth; "
+              + fetch_pins(lacking), file=sys.stderr)
     for sev, rule, msg in errors:
         LINT_COUNTS[rule] = LINT_COUNTS.get(rule, 0) + 1
+        if lacking and rule == "artifact" and NOT_HERE.match(msg):
+            n += 1
+            continue
         if sev == "warning" and collapse:
             continue
+        if sev == "warning" and first is not None and not fail_on_warning:
+            shown[rule] = shown.get(rule, 0) + 1
+            if shown[rule] > HINT_LIMIT:
+                left[rule] = left.get(rule, 0) + 1
+                continue
         print(f"{sev.upper()}: {msg}", file=sys.stderr)
         n += sev == "error" or (fail_on_warning and sev == "warning")
     if collapse and warnings:
         print(f"({len(warnings)} graph warning(s) — `cairn check` for details)",
               file=sys.stderr)
+    if left:
+        print(f"... and {sum(left.values())} more warning(s): " + ", ".join(
+            f"{count} {rule}" for rule, count in sorted(left.items()))
+            + " (`cairn check --json` lists all)", file=sys.stderr)
     return n
 
 
@@ -3087,7 +3158,7 @@ def _text_lock(name, patience, directory=None):
                      f"waiting for its result (at most {patience:.0f} s)")
             time.sleep(0.05)
     for fn in os.listdir(directory):  # left by a builder that was killed
-        if fn.startswith(f"text-{name}-") and fn.endswith(".tmp"):
+        if fn.startswith((f"text-{name}-", f"text-{name}.")) and fn.endswith(".tmp"):
             try:
                 os.unlink(os.path.join(directory, fn))
             except OSError:
@@ -3683,6 +3754,65 @@ def duplicate_findings(graph, only_ids=None, vecs=None):
     return out
 
 
+def all_duplicates(graph):
+    """`duplicate_findings` of every claim. It is the dear half of a full check
+    and depends on the claims alone, so whoever has the same ones, in this
+    checkout or another, takes the result of the first.
+
+    A result is found by a hash over the claims' git blobs. It lies in one of
+    16 files, chosen by that hash, each with its lock: the same question is
+    worked out once, and different ones seldom wait for each other.
+    """
+    claims = list(graph.claims.values())
+    if len(claims) <= TEXT_SCAN:
+        return duplicate_findings(graph)
+    import hashlib
+    stamps = _node_stamps(graph, claims)
+    edited = [i for i, stamp in enumerate(stamps) if not _is_blob_stamp(stamp)]
+    for i, claim in zip(edited, _with_bodies([claims[i] for i in edited])):
+        distinct = claim.meta.get("distinct_from")
+        stamps[i] = "text " + hashlib.sha256(repr((
+            claim.title, claim.body, sorted(map(str, distinct or ())))).encode(
+                "utf-8", "surrogatepass")).hexdigest()
+    key = hashlib.sha256("\0".join(
+        [_text_version()] + [f"{claim.id} {stamp}" for claim, stamp in zip(
+            claims, stamps)]).encode("utf-8", "surrogatepass")).hexdigest()
+    directory = _shared_graph_dir() or CACHE_DIR
+    path = os.path.join(directory, f"text-duplicates-{key[0]}.json")
+
+    def known():
+        try:
+            with open(path, encoding="utf-8") as f:
+                held = json.load(f)
+            found = [(a, b, score) for a, b, score in held["found"]]
+            if (held["key"] == key and held["crc"] == zlib.crc32(
+                    repr(found).encode()) and all(
+                    a in graph.claims and b in graph.claims for a, b, _ in found)):
+                return found
+        except (OSError, ValueError, KeyError, TypeError):
+            pass    # none yet, somebody else's, or damaged: work it out
+        return None
+    found = known()
+    if found is not None:
+        return found
+    lock = _text_lock(f"duplicates-{key[0]}", 60.0, directory)
+    try:
+        found = known() if lock is not None else None
+        if found is None:
+            found = duplicate_findings(graph)
+            if lock is not None:
+                try:
+                    _lock_publish(path, json.dumps({
+                        "key": key, "crc": zlib.crc32(repr(found).encode()),
+                        "found": found}))
+                except OSError:
+                    pass    # a full or read-only disk: this run still has it
+    finally:
+        if lock is not None:
+            lock.close()
+    return found
+
+
 # ---------------------------------------------------------------------------
 # TTL work locks. Scheduler state — never committed, never in the DSL.
 # Filesystem backend here; the interface is the contract, the backend can
@@ -3816,6 +3946,18 @@ MARK = {"OPEN": "OPEN", "ESTABLISHED": "✓", "COMPLETE": "✓",
         "REFUTED": "REFUTED", "INVALIDATED": "✗"}
 
 
+def status_of(graph, node):
+    """The status to show a reader. The compiled one stands, but where only this
+    clone's missing history makes a claim open, "open" would send somebody to
+    prove it again."""
+    return NOT_CHECKABLE if node.id in graph.not_checkable else node.status
+
+
+def mark_of(graph, node):
+    status = status_of(graph, node)
+    return MARK.get(status, status)
+
+
 def render_tree(graph, cid, locks, depth=0, seen=None, lines=None, max_depth=6):
     if lines is None:
         lines, seen = [], set()
@@ -3826,7 +3968,7 @@ def render_tree(graph, cid, locks, depth=0, seen=None, lines=None, max_depth=6):
         c = graph.claims[cid]
         ind = "  " * depth
         lockmark = " 🔒" if cid in locks else ""
-        lines.append(f"{ind}{cid} [{MARK.get(c.status, c.status)}]{lockmark} {c.title}")
+        lines.append(f"{ind}{cid} [{mark_of(graph, c)}]{lockmark} {c.title}")
         if c.status == "REFUTED":
             lines.extend(f"{ind}  {reason}" for reason in c.status_reasons)
         if cid in seen or depth >= max_depth:
@@ -3836,7 +3978,7 @@ def render_tree(graph, cid, locks, depth=0, seen=None, lines=None, max_depth=6):
         seen.add(cid)
         for rid in graph.routes_into.get(cid, ()):
             r = graph.routes[rid]
-            lines.append(f"{ind}  ├ {rid} [{MARK.get(r.status, r.status)}] {r.title}")
+            lines.append(f"{ind}  ├ {rid} [{mark_of(graph, r)}] {r.title}")
             if r.status == "INVALIDATED":
                 for reason in r.status_reasons:
                     lines.append(f"{ind}      {reason}")
@@ -3872,7 +4014,7 @@ def claim_line(c, graph, locks, width=52):
         lastmark = f"  ⚑ last missing for {last[0]}{more}"
     title = c.title if len(c.title) <= width else c.title[:width - 1] + "…"
     return (f"{c.id:<36}  {title:<{width}}  "
-            f"{MARK.get(c.status, c.status)}{lastmark}{lockmark}")
+            f"{mark_of(graph, c)}{lastmark}{lockmark}")
 
 
 def why_chain(graph, cid, limit=8):
@@ -3911,7 +4053,7 @@ def derivation_lines(graph, cid, depth=0, seen=None):
         ind = "  " * depth if depth < 1000 else f"[depth {depth}] "
         c = graph.claims[cid]
         if c.status != "ESTABLISHED":
-            out.append(f"{ind}{cid} {c.status}")
+            out.append(f"{ind}{cid} {status_of(graph, c)}")
             continue
         rid = graph.provenance.get(cid)
         if rid is None:
@@ -4284,8 +4426,11 @@ def context_packet(graph, nid, locks, budget_tokens=8000):
             sections.append((title, lines))
 
     head = [f"=== CONTEXT: {nid} ===",
-            f"KIND: {n.kind}   STATUS: {n.status}"
+            f"KIND: {n.kind}   STATUS: {status_of(graph, n)}"
             + (f"   ({'; '.join(n.status_reasons)})" if n.status_reasons else "")]
+    if nid in graph.not_checkable:
+        head.append("NOT CHECKABLE HERE: this shallow clone lacks commits that pages behind "
+                    "it are pinned to; " + graph.pins_note())
     if n.meta.get("goal") is True:
         head.append("GOAL: this claim is a top-level human goal of the program")
     lock = locks.get(nid)
@@ -4305,15 +4450,15 @@ def context_packet(graph, nid, locks, budget_tokens=8000):
         rin = []
         for rid in graph.routes_into.get(nid, []):
             r = graph.routes[rid]
-            rin.append(f"{rid} [{r.status}] {r.title}")
+            rin.append(f"{rid} [{status_of(graph, r)}] {r.title}")
             if r.status == "INVALIDATED":
                 rin += [f"    {x}" for x in r.status_reasons]
             else:
                 for q in r.get_list("requires"):
-                    rin.append(f"    requires {q} [{graph.claims[q].status}]")
+                    rin.append(f"    requires {q} [{status_of(graph, graph.claims[q])}]")
         sec("ROUTES INTO THIS CLAIM", rin)
         rneed = [f"{rid} -> {graph.routes[rid].meta.get('target')} "
-                 f"[{graph.routes[rid].status}] {graph.routes[rid].title}"
+                 f"[{status_of(graph, graph.routes[rid])}] {graph.routes[rid].title}"
                  for rid in graph.required_by.get(nid, [])]
         sec("ROUTES THAT NEED THIS CLAIM", rneed)
         reusable = [f"{c.id}  {c.title}" for _, c in
@@ -4324,13 +4469,13 @@ def context_packet(graph, nid, locks, budget_tokens=8000):
         dead = []
         for rid in graph.routes_into.get(nid, []):
             r = graph.routes[rid]
-            if r.status == "INVALIDATED":
+            if r.status == "INVALIDATED" and rid not in graph.not_checkable:
                 dead.append(f"{rid}: {'; '.join(r.status_reasons)}")
         sec("NEARBY FAILED SPACE (do not redo)", dead)
     else:
         tgt = graph.route_target[nid]
-        body = [f"target {tgt} [{graph.claims[tgt].status}]"] if tgt in graph.claims else []
-        body += [f"requires {q} [{graph.claims[q].status}]"
+        body = [f"target {tgt} [{status_of(graph, graph.claims[tgt])}]"] if tgt in graph.claims else []
+        body += [f"requires {q} [{status_of(graph, graph.claims[q])}]"
                  for q in n.get_list("requires") if q in graph.claims]
         sec("IMPLICATION", body)
         if n.status == "INVALIDATED":
@@ -8303,14 +8448,15 @@ def cmd_check(args):
         only = changed
         if only is None:
             git_warning = True
-    dups = duplicate_findings(graph, only_ids=only) if graph_valid else []
+    dups = ([] if not graph_valid else all_duplicates(graph) if only is None
+            else duplicate_findings(graph, only_ids=only))
     # An error in a route's file does more than fail this check: the route
     # stops counting, and claims far from the file change status. Say so here,
     # or the first to notice is whoever reads a settled claim as open.
     if graph.schema_invalid_routes:
         def cost(claims):
             return (", ".join(claims[:3]) + (", ..." if len(claims) > 3 else ""))
-        each, together = graph.switched_off(HINT_LIMIT)
+        each, together, n_off = graph.switched_off(HINT_LIMIT)
         for rid, claims in each:
             errors.append(("warning", "switched-off", (
                 f"{graph.routes[rid].relpath}: the error in this file switches the "
@@ -8318,7 +8464,7 @@ def cmd_check(args):
                 + ("" if claims is None else
                    "; no claim changes status by that" if not claims else
                    f"; {len(claims)} claim(s) change status by that: {cost(claims)}")))
-        more = len(graph.schema_invalid_routes) - len(each)
+        more = n_off - len(each)
         if more:
             errors.append(("warning", "switched-off", (
                 f"research/: errors switch off {more} more route(s); all of them "
@@ -8452,7 +8598,7 @@ def cmd_check(args):
 
     if git_warning:
         print("WARNING: git unavailable; checking everything", file=sys.stderr)
-    report_errors(errors, fail_on_warning=args.strict)
+    report_errors(errors, fail_on_warning=args.strict, first=changed or set())
     if n_detached:
         print("to reconnect a lane: add a route from a reachable claim to its "
               "top, or mark the top root: true if it is a genuine program "
@@ -8561,17 +8707,29 @@ def cmd_frontier(args):
     payload = {"status": "ok", "frontier": [
         {"id": q, "title": graph.claims[q].title, "impact": graph.claim_impact[q],
          "claimed": q in locks} for q in flat_holes]}
+    as_json = getattr(args, "json", False)
+    # A list of thousands is read by nobody, and it is ranked: print its head
+    # and say how long it is. --json always has every hole.
+    limit = getattr(args, "limit", 0)
+    limit = limit if limit > 0 and not as_json else None
+
+    def rest(holes, how="--limit 0"):
+        more = len(holes) - (limit or len(holes))
+        return [f"  ... and {more} more, ranked lower (`cairn frontier {how}` "
+                "lists all)"] if more > 0 else []
     if getattr(args, "flat", False) or (not graph.goals and not only_goal):
-        human = "\n".join(claim_line(graph.claims[q], graph, locks) for q in flat_holes)
+        human = "\n".join([claim_line(graph.claims[q], graph, locks)
+                           for q in flat_holes[:limit]]
+                          + rest(flat_holes, "--flat --limit 0"))
         return emit(args, payload, human or "(no open holes)")
 
-    attempts, as_json = lock_attempts(), getattr(args, "json", False)
+    attempts = lock_attempts()
     goals, elsewhere = frontier_view(graph, only_goal=only_goal)
     L, payload["goals"] = [], []
     for g in goals:
         gid = g["id"]
         c = graph.claims[gid]
-        L.append(f"TOWARD {gid} [{c.status}] — {c.title}")
+        L.append(f"TOWARD {gid} [{status_of(graph, c)}] — {c.title}")
         gp = {"id": gid, "node_status": c.status, "connected": g["connected"],
               "obstruction_sensitive": g.get("obstruction_sensitive", False),
               "counterfactual_unstable": g.get("counterfactual_unstable", False),
@@ -8593,7 +8751,7 @@ def cmd_frontier(args):
             elif g["connected"] is False:
                 L.append("  (no complete route-tree yet: resolving every hole below "
                          "still doesn't reach the goal — a route is missing somewhere)")
-            for h in g["holes"]:
+            for h in g["holes"][:limit]:
                 L.append("  " + claim_line(graph.claims[h], graph, locks))
                 notes = []
                 if h in g["necessary"]:
@@ -8613,11 +8771,13 @@ def cmd_frontier(args):
                     "impact": graph.claim_impact[h], "claimed": h in locks,
                     "necessary": h in g["necessary"], "path_to_goal": path,
                     "prior_attempts": max(prior, 0)})
+            L += rest(g["holes"], f"--goal {gid} --limit 0")
         payload["goals"].append(gp)
         L.append("")
     if elsewhere and not only_goal:
         L.append("ELSEWHERE (on no live path to any goal)")
-        L += ["  " + claim_line(graph.claims[h], graph, locks) for h in elsewhere]
+        L += ["  " + claim_line(graph.claims[h], graph, locks)
+              for h in elsewhere[:limit]] + rest(elsewhere)
         payload["elsewhere"] = [
             {"id": h, "title": graph.claims[h].title,
              "impact": graph.claim_impact[h], "claimed": h in locks}
@@ -8681,8 +8841,8 @@ def _haystack(graph, with_notes, words):
     return corpora, rows
 
 
-def _hit_rows(hits):
-    return [f"{key:<44} [{kind}/{status}] {title}"
+def _hit_rows(hits, hidden):
+    return [f"{key:<44} [{kind}/{NOT_CHECKABLE if key in hidden else status}] {title}"
             for _, key, kind, status, title in hits]
 
 
@@ -8760,8 +8920,9 @@ def cmd_search(args):
             lambda: _search(graph, queries, args.limit, args.notes))
 
     empty = "(nothing similar)" if similar else "(no matches)"
+    hidden = graph.not_checkable
     if len(groups) == 1:
-        human = "\n".join(_hit_rows(groups[0][1])) or empty
+        human = "\n".join(_hit_rows(groups[0][1], hidden)) or empty
     else:
         blank = [query for query, hits in groups if not hits]
         total = sum(len(h) for _, h in groups)
@@ -8771,12 +8932,13 @@ def cmd_search(args):
         L = [head]
         for query, hits in groups:
             L.append(f"── {query}")
-            L += ["  " + r for r in _hit_rows(hits)] or ["  " + empty]
+            L += ["  " + r for r in _hit_rows(hits, hidden)] or ["  " + empty]
         human = "\n".join(L)
 
     payload = {"status": "ok", "queries": queries, "results": [
         {"query": query, "id": key, "kind": kind, "node_status": status,
-         "title": title, "score": round(score, 2)}
+         "title": title, "score": round(score, 2),
+         **({"not_checkable_here": True} if key in hidden else {})}
         for query, hits in groups
         for score, key, kind, status, title in hits]}
     return emit(args, payload, human)
@@ -8829,12 +8991,17 @@ def cmd_lock(args):
     if n.status != "OPEN":
         state = "already established" if n.status == "ESTABLISHED" else "proved false"
         raise SystemExit(f"{args.id!r} is {state}; lock claims an open claim")
+    if args.id in graph.not_checkable:
+        raise SystemExit(f"{args.id!r} is not checkable here, so it may well be settled: this "
+                         "shallow clone lacks commits that pages behind it are pinned to; "
+                         + graph.pins_note())
     lock, holder = acquire_lock(args.id, parse_ttl(args.ttl))
     locks = all_locks()
     held = [{"id": nid, "expires_at": lk["expires_at"]}
             for nid, lk in locks.items()]
-    roster = ("all active locks: "
-              + ", ".join(f"{nid} ({fmt_remaining(lk)})" for nid, lk in locks.items()))
+    others = len(set(locks) - {args.id})
+    roster = (f"{others} other hole(s) claimed (`cairn status` lists them)" if others
+              else "no other hole is claimed")
     if lock is None:
         return emit(args, {"status": "claimed", "id": args.id,
                            "expires_at": holder["expires_at"], "locks": held},
@@ -8882,9 +9049,13 @@ def cmd_status(args):
     L = [f"{len(graph.claims)} claims ({est} established, {ref} refuted) · "
          f"{len(graph.routes)} routes ({len(graph.invalidated)} invalidated) · "
          f"{len(actionable)} frontier holes · {len(locks)} active claims"]
+    hidden = sorted(graph.not_checkable.intersection(graph.claims))
+    if hidden:
+        L.append(f"{len(hidden)} claim(s) not checkable in this shallow clone, so not known to "
+                 f"be open: {', '.join(hidden[:3])}{', ...' if len(hidden) > 3 else ''}")
     if graph.goals:
         L.append("goals:")
-        L += [f"  {gid} [{graph.claims[gid].status}] {graph.claims[gid].title}"
+        L += [f"  {gid} [{status_of(graph, graph.claims[gid])}] {graph.claims[gid].title}"
               for gid in graph.goals]
     views, _ = frontier_view(graph, with_necessity=False)
     toward_set = {h for g in views for h in g["holes"]}
@@ -8911,6 +9082,8 @@ def cmd_status(args):
                "goals": [{"id": g, "node_status": graph.claims[g].status}
                          for g in graph.goals],
                "locks": sorted(locks)}
+    if hidden:
+        payload["not_checkable_here"] = hidden
     return emit(args, payload, "\n".join(L))
 
 
@@ -8974,7 +9147,7 @@ def cmd_why(args):
     L = []
     if n.kind == "route":
         reqs = n.get_list("requires")
-        L.append(f"{args.id} [{n.status}] route — {n.title}")
+        L.append(f"{args.id} [{status_of(graph, n)}] route — {n.title}")
         L.append(f"  {' AND '.join(map(str, reqs)) if reqs else '(direct proof)'} "
                  f"=> {n.meta.get('target')}")
         L += ["  " + r for r in n.status_reasons]
@@ -8991,7 +9164,11 @@ def cmd_why(args):
                 r = graph.routes[rid]
                 L.append(f"  invalid route: {rid} — {'; '.join(r.status_reasons)}")
         else:
-            L.append(f"{args.id} [OPEN] — {n.title}")
+            L.append(f"{args.id} [{status_of(graph, n)}] — {n.title}")
+            hidden = args.id in graph.not_checkable
+            if hidden:
+                L.append("not known to be open: this shallow clone lacks commits that pages "
+                         "behind it are pinned to; " + graph.pins_note())
             locks = all_locks()
             live = [rid for rid in graph.routes_into.get(args.id, [])
                     if graph.routes[rid].status != "INVALIDATED"]
@@ -9000,12 +9177,14 @@ def cmd_why(args):
                 L += ["  " + x for x in
                       render_tree(graph, args.id, locks, max_depth=4)[1:]]
             else:
-                L.append("frontier hole: no live routes into it — prove it directly "
-                         "(a route with requires: []) or decompose it with a new route")
+                L += [] if hidden else [
+                    "frontier hole: no live routes into it — prove it directly "
+                    "(a route with requires: []) or decompose it with a new route"]
                 for rid in graph.routes_into.get(args.id, []):
                     r = graph.routes[rid]
                     if r.status == "INVALIDATED":
-                        L.append(f"  dead: {rid} — {'; '.join(r.status_reasons)}")
+                        L.append(f"  {'not checkable here' if rid in graph.not_checkable else 'dead'}"
+                                 f": {rid} — {'; '.join(r.status_reasons)}")
         chain = why_chain(graph, args.id)
         if chain:
             L.append("why it matters: "
@@ -9017,7 +9196,8 @@ def cmd_why(args):
         if n.status == "OPEN":
             L += stakes_lines(graph, args.id, waiting)
     payload = {"status": "ok", "id": args.id, "kind": n.kind,
-               "node_status": n.status, "why": L}
+               "node_status": n.status, "why": L,
+               **({"not_checkable_here": True} if args.id in graph.not_checkable else {})}
     return emit(args, payload, "\n".join(L))
 
 
@@ -9214,7 +9394,9 @@ COMMAND_LINE = (
      (_JSON,
       ("--goal", {"metavar": "ID",
                   "help": "restrict to holes on live paths into this claim"}),
-      ("--flat", dict(_FLAG, help="ungrouped impact-ranked list (the pre-2.3 view)")))),
+      ("--flat", dict(_FLAG, help="ungrouped impact-ranked list (the pre-2.3 view)")),
+      ("--limit", {"type": int, "default": 20, "metavar": "N",
+                   "help": "print the first N holes of each list (default 20; 0: all)"}))),
     ("why", (), "derivation if established; decomposition, why-it-matters and "
      "stakes-both-ways if open", (_JSON, _ID)),
     ("context", (), "bounded context packet (statement, derivation, routes, "
