@@ -2047,7 +2047,14 @@ _CHAR_ATOM.update((ch, ("punct", "\\" + ch)) for ch in "{}%#&$")
 _CHAR_ATOM["~"] = ("op", r"\sim")
 _CHAR_ATOM.update((ch, ("op", t)) for ch, t in TEX_UNICODE.items())
 _CHAR_ATOM[" "] = ("sp", " ")
-_WORD_ATOM = {}   # word -> atom, filled as words are met (bounded below)
+_TOKEN_ATOM = {}  # token -> atom, filled as tokens are met (bounded below)
+# Longest first where one can begin another, as the parser below takes them.
+_TEX_TOKEN = re.compile("|".join([
+    r"[a-z]+(?:-[a-z]+)+", r"[A-Za-z]+", r"[0-9]+(?:\.[0-9]+)?", " ",
+    *(re.escape(a) for a, _ in ASCII_OPS),
+    r"[_^](?:\([^()]*\)|\{[^{}]*\}|[-+]?[A-Za-z0-9]+|[*'])",
+    "[" + "".join(SUB_DIGITS) + "]+", "[" + "".join(SUP_DIGITS) + "]+", "."]),
+    re.S)
 _TEX_WORD = re.compile(r"[A-Za-z]+")
 _TEX_NUMBER = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 _TEX_SCRIPT = re.compile(r"[-+]?[A-Za-z0-9]+|[*']")
@@ -2057,22 +2064,37 @@ _TEX_COMMAND_END = re.compile(r"\\[A-Za-z]+$")
 
 def _word_atom(w):
     if w in GREEK_WORDS:
-        atom = ("var", GREEK_WORDS[w])
-    elif w in OP_WORDS:
-        atom = ("op", OP_WORDS[w])
-    elif len(w) == 1:
-        atom = ("var", w)
-    elif w.lower() in MATH_STOPWORDS:
-        atom = ("word", r"\text{" + w + "}")
-    else:
-        atom = ("var", r"\mathrm{" + w + "}")
-    if len(_WORD_ATOM) < 50_000:
-        _WORD_ATOM[w] = atom
-    return atom
+        return ("var", GREEK_WORDS[w])
+    if w in OP_WORDS:
+        return ("op", OP_WORDS[w])
+    if len(w) == 1:
+        return ("var", w)
+    if w.lower() in MATH_STOPWORDS:
+        return ("word", r"\text{" + w + "}")
+    return ("var", r"\mathrm{" + w + "}")
 
 
 def _tex_atoms(src):
     """Translate the shorthand into (kind, tex) atoms, or None to decline."""
+    atoms = []
+    for tok in _TEX_TOKEN.findall(src):
+        atom = _TOKEN_ATOM.get(tok)
+        if atom is None:
+            parsed = _parse_tex_atoms(tok)
+            # False: nothing containing this can be translated.  Empty: the
+            # token is not one atom by itself, so read it in its surroundings.
+            atom = (False if parsed is None and tok not in "_^" else
+                    parsed[0] if parsed and len(parsed) == 1 else ())
+            if len(_TOKEN_ATOM) < 100_000:
+                _TOKEN_ATOM[tok] = atom
+        if not atom:
+            return None if atom is False else _parse_tex_atoms(src)
+        atoms.append(atom)
+    return atoms
+
+
+def _parse_tex_atoms(src):
+    """_tex_atoms, one character after another."""
     atoms, i, n = [], 0, len(src)
     while i < n:
         ch = src[i]
@@ -2102,7 +2124,7 @@ def _tex_atoms(src):
                     atoms.append(("word", r"\text{" + hy.group(0) + "}"))
                     i = hy.end()
                     continue
-            atoms.append(_WORD_ATOM.get(w) or _word_atom(w))
+            atoms.append(_word_atom(w))
             i = end
             continue
         if ch == "_" or ch == "^":
@@ -3831,11 +3853,19 @@ def autolink(html_str, ids):
 
 def _autolink_known(html_str, known):
     """autolink, given exactly which of the text's tokens are node ids."""
-    parts = _TAG.split(html_str)
-    out, in_a, in_math = [], 0, False
+    # Anchors and typeset formulas never span lines of generated HTML, so a
+    # line naming no node can be left alone without being looked into.
+    return "\n".join(
+        _autolink_line(line, known) if any(k in line for k in known) else line
+        for line in html_str.split("\n"))
+
+
+def _autolink_line(line, known):
+    parts = _TAG.split(line)
+    in_a, in_math = 0, False
     link = lambda m: (f'<a href="{m.group(0)}.html">{m.group(0)}</a>'
                       if m.group(0) in known else m.group(0))
-    for part in parts:
+    for i, part in enumerate(parts):
         if part.startswith("<"):
             if part.startswith("<a"):
                 in_a += 1
@@ -3847,9 +3877,8 @@ def _autolink_known(html_str, known):
                 in_math = False
         # an anchor inside a formula would split the text node KaTeX needs
         elif not in_a and not in_math and any(k in part for k in known):
-            part = _ID_TOKEN.sub(link, part)
-        out.append(part)
-    return "".join(out)
+            parts[i] = _ID_TOKEN.sub(link, part)
+    return "".join(parts)
 
 
 def goal_depths(graph):
