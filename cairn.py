@@ -193,7 +193,7 @@ SITE_DIR = os.path.join(STATE_DIR, "site")     # per checkout: a build artifact
 _SHARED = None
 
 
-def _publish(path, text):
+def _lock_publish(path, text):
     """Write a small state file so that no reader, and no crash, ever sees
     half of it. The name is unique per writer: many run at once."""
     tmp = f"{path}.{os.getpid()}.{time.time_ns()}.tmp"
@@ -251,7 +251,7 @@ def shared_dir():
                 key = r.stdout.split()[-1][:12]
         try:
             os.makedirs(CACHE_DIR, exist_ok=True)
-            _publish(stamp, key + "\n")
+            _lock_publish(stamp, key + "\n")
         except OSError:
             pass
     if not key:
@@ -3826,8 +3826,8 @@ def lock_attempts():
             rest = block[whole:]
         if done - start >= ATTEMPTS_SAVE:
             try:
-                _publish(memo, json.dumps({"inode": inode, "offset": done,
-                                           "mark": mark(done), "counts": counts}))
+                _lock_publish(memo, json.dumps({"inode": inode, "offset": done,
+                                                "mark": mark(done), "counts": counts}))
             except OSError:
                 pass
         _count_locks(rest, counts)     # a line still missing its newline
