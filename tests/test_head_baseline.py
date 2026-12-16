@@ -235,16 +235,26 @@ class HeadBaselineTests(unittest.TestCase):
         self.claim("target-claim")
         self.commit()
         self.route("new-proof", "target-claim")
-        blob = self.git("rev-parse", "HEAD:research/target-claim.md").strip()
         self.claim("target-claim", "Edited.")
-        current = self.current()
-        path = self.root / ".git" / "objects" / blob[:2] / blob[2:]
-        os.chmod(path, 0o600)
-        os.unlink(path)
-        for ask in (lambda: cairn.head_graph(current),
-                    lambda: cairn.previous_graph({"target-claim"}, current)):
-            with self.assertRaisesRegex(RuntimeError, "incomplete Cairn baseline"):
-                ask()
+        current, status = self.current(), cairn.GitStatus()
+        self.assertEqual({"target-claim", "new-proof"}, status.changed)
+        for lost, asks in (("HEAD:research/target-claim.md", (
+                               lambda: cairn.head_graph(current),
+                               lambda: cairn.previous_graph({"target-claim"}, current))),
+                           ("HEAD:research", (lambda: cairn.head_graph(current, status),))):
+            name = self.git("rev-parse", lost).strip()
+            path = self.root / ".git" / "objects" / name[:2] / name[2:]
+            os.chmod(path, 0o600)
+            os.unlink(path)
+            for ask in asks:
+                with self.assertRaisesRegex(RuntimeError, "incomplete Cairn baseline"):
+                    ask()
+
+    def test_a_commit_without_research_is_an_empty_baseline(self):
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "c")
+        self.claim("first-claim")
+        self.assertEqual({}, self.cairn.head_graph(self.current()).nodes)
 
 
 if __name__ == "__main__":

@@ -7824,6 +7824,9 @@ def head_graph(current=None, status=None):
 def _head_graph(current, status, moved):
     tree = next(_cat_file_batch([f"{status.head}:research"], ["tree"], b"tree"),
                 None) if status.head else None
+    if tree is None and status.head and _git(
+            "rev-parse", "-q", "--verify", f"{status.head}:research").returncode == 0:
+        raise RuntimeError("incomplete Cairn baseline: git cannot read HEAD's research/")
     kept, wanted = [], {}
     if tree is not None:
         # raw tree: "<mode> <name>\0" and the object's name in binary
