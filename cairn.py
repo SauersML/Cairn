@@ -629,12 +629,16 @@ def _signature(name, st):
     return (name, st.st_mtime_ns, st.st_size, st.st_ino)
 
 
+def _clock_tick(mtime_ns):
+    """How far a file's mtime may lag behind the clock. Linux stamps files
+    from a clock that ticks every 1-10 ms; a whole number of seconds means a
+    filesystem that keeps nothing finer (FAT: two)."""
+    return 2_000_000_000 if mtime_ns % 1_000_000_000 == 0 else 12_000_000
+
+
 def _settled(mtime_ns, now_ns):
-    """False while another write could still get this same mtime. Linux
-    stamps files from a clock that ticks every 1-10 ms; a whole number of
-    seconds means a filesystem that keeps nothing finer (FAT: two)."""
-    tick = 2_000_000_000 if mtime_ns % 1_000_000_000 == 0 else 12_000_000
-    return not 0 <= now_ns - mtime_ns < tick
+    """False while another write could still get this same mtime."""
+    return not 0 <= now_ns - mtime_ns < _clock_tick(mtime_ns)
 
 
 def load_nodes(errors, research_dir=RESEARCH_DIR, relroot=REPO):
@@ -2295,6 +2299,7 @@ def _finish(graph, index, hit, started, **phases):
     graph.compile_errors = list(graph.errors)
     # identifies everything graph.json is made from; None when not known
     graph.source_manifest = index.content if index else None
+    graph._index = index         # which version of each file that was
     graph.cache_hit = hit
     TELEMETRY_EXTRA.update({
         "cache_hit": hit, "nodes": len(graph.nodes),
@@ -2370,6 +2375,8 @@ def _compile_cached(research_dir, repo, use_cache, started):
     for attempt in range(3):
         old, scan = _open_index(CACHE_DIR), _Scan(research_dir)
         same = old is not None and old.matches(scan)
+        if same:
+            old.scan = scan
         if same and use_cache and _artifacts_as_cached(old, repo, False):
             graph = _restore(old, old.nodes(research_dir, repo),
                              old.load_errors() + old.lint, repo)
@@ -7411,14 +7418,18 @@ class GitStatus:
     is first asked for."""
 
     def __init__(self):
-        self._proc = self._start("--porcelain=v2", "--branch", "--no-ahead-behind")
+        self.began = time.time_ns()
+        # A rename is one id gone and another new, so ask for it in that form.
+        self._proc = self._start("--porcelain=v2", "--branch", "--no-ahead-behind",
+                                 "--no-renames")
         self._read = False
 
     @staticmethod
     def _start(*flags):
         try:
             return subprocess.Popen(
-                [_git_program(), "-C", REPO, "status", *flags, "-z", "--", "research"],
+                [_git_program(), "-C", REPO, "status", *flags, "-z",
+                 "--untracked-files=all", "--", "research"],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 close_fds=False, env=_git_env())
         except OSError:
@@ -7430,17 +7441,15 @@ class GitStatus:
         self._read = True
         self._head = self._changed = None    # commit; ids. None: no git here
         self._before = {}    # id -> where git keeps the file HEAD has of it
-        self._renamed = set()     # ids whose file HEAD has under this name only
         proc, self._proc = self._proc, None
         out = proc.communicate()[0] if proc else b""
-        if proc and proc.returncode == 129:       # git older than 2.17
+        if proc and proc.returncode == 129:       # git older than 2.18
             proc = self._start("--porcelain")
             out = b"\0".join(_status_as_v2(proc.communicate()[0].split(b"\0")))
         if proc is None or proc.returncode != 0:
             return
         self._changed = set()
-        records = iter(out.split(b"\0"))
-        for record in records:
+        for record in out.split(b"\0"):
             kind = record[:2]
             if kind == b"# ":
                 if record.startswith(b"# branch.oid ") and b"(" not in record:
@@ -7450,27 +7459,21 @@ class GitStatus:
             elif kind == b"1 ":
                 parts = record.split(b" ", 8)
                 self._note(parts[8], parts[6].decode())
-            elif kind == b"2 ":
-                parts = record.split(b" ", 9)
-                self._note(parts[9])
-                source = next(records)
-                if parts[8][:1] == b"R":
-                    self._note(source, parts[6].decode().strip("-"), renamed=True)
             elif kind == b"u ":
                 self._note(record.split(b" ", 10)[10], "")
 
-    def _note(self, path, blob=None, renamed=False):
+    def _note(self, path, blob=None):
         nid = _node_file(path)
         if nid is None:
             return
-        (self._renamed if renamed else self._changed).add(nid)
+        self._changed.add(nid)
         if blob == "":           # HEAD has a version, but this is not its name
             blob = f"{self._head or 'HEAD'}:research/{nid}.md"
         if blob and blob.strip("0"):
             self._before[nid] = blob
 
     def __getattr__(self, name):
-        if name not in ("head", "changed", "before", "renamed"):
+        if name not in ("head", "changed", "before"):
             raise AttributeError(name)
         self._collect()
         return getattr(self, "_" + name)
@@ -7498,8 +7501,7 @@ def _status_as_v2(records):
             if b"R" in code or b"C" in code:
                 source = next(records)
                 if b"R" in code:
-                    yield b"2 " + b"- " * 7 + b"R " + path
-                    yield source
+                    yield b"u " + b"- " * 9 + source
 
 
 def _log_groups(window, *revisions):
@@ -7737,22 +7739,51 @@ def _baseline(current, kept, fetched):
 
 
 def _parse_blobs(objects):
-    """{id: Node} for {id: object name}, of those that are there and parse."""
-    nodes = {}
+    """{id: Node} for {id: object name}, of those that parse. Git just named
+    these objects: one it cannot produce is an error, not a smaller graph."""
+    nodes, missing = {}, set(objects)
     for nid, blob in _cat_file_batch(list(objects.values()), list(objects)):
+        missing.discard(nid)
         text = blob.decode("utf-8")
         if "\r" in text:         # as open() reads the working tree
             text = text.replace("\r\n", "\n").replace("\r", "\n")
         load_node_text(text, os.path.join(RESEARCH_DIR, nid + ".md"), nodes, [], REPO)
+    if missing:
+        raise RuntimeError("incomplete Cairn baseline: git cannot read HEAD's "
+                           + ", ".join(sorted(missing)[:5]))
     return nodes
+
+
+def _moved(current, status):
+    """(ids whose file may be another version in `current` than it was when
+    git looked, whether files may have come or gone in between). Somebody else
+    may be editing the same checkout, and git runs beside the compile."""
+    status.changed               # from here on git is done looking
+    index = getattr(current, "_index", None)
+    if index is None or index.scan is None:
+        return set(current.nodes), True
+    now, moved = _Scan(RESEARCH_DIR), set()
+    if now.raw != index.scan.raw:
+        rows = set(now.rows())
+        moved = {row[0][:-3] for row in index.signatures() if row not in rows}
+    dated, began = index.ints("mtime"), status.began
+    if max(dated, default=0) > began - 2_000_000_000:
+        moved.update(name[:-3] for name, mtime in zip(index.names, dated)
+                     if mtime > began - _clock_tick(mtime))
+    folder = os.stat(RESEARCH_DIR).st_mtime_ns
+    return moved, bool(moved) or folder > began - _clock_tick(folder)
 
 
 def head_graph(current=None, status=None):
     """The graph as of HEAD (empty if research/ is not committed yet), or
     `current` where it would solve alike: see _baseline."""
-    status = status or GitStatus()
     if current is None:
         current, _ = compile_graph(use_cache=False)
+    status = status or GitStatus()
+    return _head_graph(current, status, _moved(current, status)[0])
+
+
+def _head_graph(current, status, moved):
     tree = next(_cat_file_batch([f"{status.head}:research"], ["tree"], b"tree"),
                 None) if status.head else None
     kept, wanted = [], {}
@@ -7760,7 +7791,7 @@ def head_graph(current=None, status=None):
         # raw tree: "<mode> <name>\0" and the object's name in binary
         width = len(status.head) // 2
         entry = re.compile(rb"(\d+) ([^\0]+)\0(.{%d})" % width, re.S)
-        dirty = status.changed | status.renamed
+        dirty = status.changed | moved
         for mode, name, blob in entry.findall(tree[1]):
             nid = _node_file(b"research/" + name)
             if nid is None or mode in (b"40000", b"160000"):
@@ -7787,7 +7818,7 @@ def _cat_file_batch(revs, paths, kind=b"blob"):
     except OSError:
         return
     if proc.returncode != 0:
-        return
+        raise RuntimeError(f"git cat-file failed in {REPO}")
     out, at = proc.stdout, 0
     for path in paths:
         nl = out.find(b"\n", at)
@@ -7804,23 +7835,24 @@ def _cat_file_batch(revs, paths, kind=b"blob"):
 
 
 def previous_graph(changed_ids, current=None, status=None):
-    """The graph before the uncommitted changes to `changed_ids`: `current`
-    with those files as HEAD has them. Returns None when git is unavailable or
-    the change set is degenerate, and `current` itself where it would solve
-    alike: see _baseline."""
-    if changed_ids is None or not changed_ids or len(changed_ids) > 200:
+    """The graph before the uncommitted changes: None when `changed_ids` is,
+    for git is unavailable; `current` itself when there are none, or where it
+    would solve alike (see _baseline). Otherwise head_graph(), short of having
+    git list all of HEAD when the changes alone say what that was."""
+    if changed_ids is None:
         return None
     if current is None:
         current, _ = compile_graph(use_cache=False)
-    if status is None:
-        before = {nid: f"HEAD:research/{nid}.md" for nid in changed_ids}
-        dirty = changed_ids
-    else:
-        # a renamed file existed too, under the name it no longer has
-        before, dirty = status.before, changed_ids | status.renamed
-    return _baseline(current, [nid for nid in current.nodes if nid not in dirty],
-                     _parse_blobs({nid: before[nid] for nid in sorted(dirty)
-                                   if nid in before}))
+    if not changed_ids:
+        return current
+    status = status or GitStatus()
+    if status.changed is None:
+        return None
+    moved, unsure = _moved(current, status)
+    if unsure or status.head is None:
+        return _head_graph(current, status, moved)
+    return _baseline(current, [nid for nid in current.nodes if nid not in status.changed],
+                     _parse_blobs(dict(sorted(status.before.items()))))
 
 
 def remaining_cost(graph, assume=frozenset()):
@@ -8038,12 +8070,8 @@ def cmd_check(args):
     # naming a hole is not finishing it: a NEW open claim must record at
     # least one attack (or say why the attack is deferred) before parking
     # An empty research diff means the working graph is its own baseline.
-    # `previous_graph` deliberately returns None for that case because there
-    # is no delta to compile, but lint transitions must distinguish it from
-    # git being unavailable.
-    prev = ((graph if changed == set()
-             else previous_graph(changed, graph, status))
-            if graph_valid else None)
+    # Unlike git being unavailable, that case has a known exact baseline.
+    prev = previous_graph(changed, graph, status) if graph_valid else None
     previous_dead = set(prev.dead_work) if prev is not None else set()
     newly_dead = sorted(set(graph.dead_work) - previous_dead)
     for cid in newly_dead:

@@ -248,7 +248,7 @@ class RepositoryTests(unittest.TestCase):
         status = cairn.GitStatus()
         self.assertEqual((None, {"one"}, {}), (status.head, status.changed, status.before))
         self.assertEqual({}, cairn.head_graph().nodes)
-        self.assertIsNone(cairn.previous_graph({f"n{i}" for i in range(201)}))
+        self.assertEqual({}, cairn.previous_graph({"one"}).nodes)
 
     def test_status_reads_every_kind_of_change(self):
         for nid in ("kept", "edited", "gone", "uncached", "staged", "old-name"):
@@ -267,19 +267,18 @@ class RepositoryTests(unittest.TestCase):
         (self.research / "sub").mkdir()
         (self.research / "sub" / "deep.md").write_text("not a node")
         cairn = load_cairn(self.root)
-        want = {"edited", "gone", "uncached", "staged", "new-name", "untracked",
+        want = {"edited", "gone", "uncached", "staged", "old-name", "new-name", "untracked",
                 "caf\u00e9 x"}
 
         def seen(status):
             fetched = {nid for nid, _ in cairn._cat_file_batch(
                 list(status.before.values()), list(status.before))}
-            return status.changed, status.renamed, fetched
+            return status.changed, fetched
 
-        expected = (want, {"old-name"},
-                    {"edited", "gone", "uncached", "staged", "old-name"})
+        expected = (want, {"edited", "gone", "uncached", "staged", "old-name"})
         self.assertEqual(expected, seen(cairn.GitStatus()))
 
-        # git before 2.17 knows neither of the flags used above
+        # git before 2.18 does not know every flag used above
         start = cairn.GitStatus._start
 
         def old_git(*flags):
