@@ -99,8 +99,10 @@ the nearest such ancestor of THIS FILE (so a copy committed into a repo
 finds that repo from anywhere), else the working directory itself.
 
 STATE: .cairn/ under the root holds what belongs to ONE COPY of the
-project — the compile cache and the generated site. Leases and the usage
-log belong to the PROGRAM, so they live once per project under
+project — the compile cache (cache/nodes.idx and cache/nodes-*.dat, plus
+indexes for search; safe to delete) and the generated site. Leases and the
+usage log belong to the PROGRAM, and so do the parses of committed files
+that a fresh clone starts from, so they live once per project under
 $XDG_STATE_HOME/cairn/<owner>-<repo> (from the git remote, the one string
 every clone agrees on; the root commit when there is no remote; $CAIRN_STATE
 to say so directly). Workers run in throwaway clones and worktrees: under
@@ -293,7 +295,7 @@ NON_NODE_FILES = {"README.md", "FRONTIER.md"}
 KINDS = ("claim", "route")
 CACHE_FORMAT = 3
 
-__version__ = "2.13.0"
+__version__ = "2.14.0"
 
 EXIT_OK, EXIT_DUP, EXIT_LEASE, EXIT_INVALID, EXIT_USAGE = 0, 2, 3, 4, 64
 

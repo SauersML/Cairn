@@ -89,7 +89,9 @@ adjacent squares opposite colors.
 
 Allowed keys — claims: `rg, id, kind, title, root, goal, invalidates,
 refuted_by, distinct_from, artifacts`; routes: `rg, id, kind, title, target,
-requires, artifacts`. Anything else is a lint error. `root: true` marks
+requires, artifacts`. Anything else is a lint error, and a route whose file
+has an error never counts as a proof: it stays visible as `INVALIDATED`, with
+the reason, until the file is repaired. `root: true` marks
 program-level targets; reachability is computed from roots.
 `distinct_from: {other-id: why}` answers the duplicate detector once
 you've confirmed two similar claims are genuinely different.
@@ -102,7 +104,7 @@ that justify the node.
 | `research/artifacts/` | Substantial proof artifacts routes may cite. |
 | `notes/` | Prose corpus: derivations, audits, dead ends, and session logs. Searchable (`cairn search --notes`) and citable through `artifacts:`, but never compiled: only claims and routes change graph state. |
 | `.cairn/` | This copy's machine state — compile cache, generated site. Never commit it. |
-| `$XDG_STATE_HOME/cairn/<owner>-<repo>/` | The **program's** state — leases and the usage log — keyed off the git remote, so every clone and worktree of the project shares one. Under `.cairn/` a lease was invisible to every worker it should warn, and the log was thrown away with the throwaway clone that wrote it. |
+| `$XDG_STATE_HOME/cairn/<owner>-<repo>/` | The **program's** state — leases, the usage log and parses for the next clone — keyed off the git remote, so every clone and worktree of the project shares one. Under `.cairn/` a lease was invisible to every worker it should warn, and the log was thrown away with the throwaway clone that wrote it. |
 
 ## The compiler
 
@@ -140,10 +142,15 @@ refutation are errors. It then derives:
   and **circular reasoning** — but never `A ⟺ B`, which is the kernel's
   own way to write an equivalence.
 
-Outputs: `.cairn/cache/graph.json` (portable derived state),
-`.cairn/cache/nodes.sqlite3` (validated parsed-source cache), and
-`research/FRONTIER.md` (human dashboard, regenerated every run). Query commands
-reuse the SQLite cache only when the complete source manifest is unchanged.
+Outputs: `.cairn/cache/graph.json` (portable derived state)
+and `research/FRONTIER.md` (human dashboard, regenerated every run).
+
+Parsed files and the solved graph are cached in `.cairn/cache/`: `nodes.idx`
+is the index every command reads, `nodes-*.dat` the log of parsed files behind
+it. Any command brings the cache up to date, reading only the files that
+changed; `check` lints and solves afresh every time. A new clone starts from
+what another clone has parsed (kept in the program's state directory). All of
+it is safe to delete, and a damaged or missing cache only costs time.
 
 ## The CLI
 
@@ -161,7 +168,7 @@ Read-only over canonical files and deliberately small — twelve commands:
 | `impact <id>` | full counterfactual delta if this claim were established: claims gained/retracted and routes closed/reactivated |
 | `lock <id> --ttl 45m` | claim a hole (advisory, identity-free); every reply lists the full active-lock roster |
 | `unlock <id>` | release a claim |
-| `site` | static HTML site into `.cairn/site/` (`--serve` to preview) |
+| `site` | static HTML site into `.cairn/site/` (`--serve` to preview). Optional files beside `cairn.py` join every page: `math_macros.js` (sets `window.CAIRN_MATH_MACROS` for KaTeX), `math_explainer.js` and `math_explainer.css` |
 | `telemetry` | usage summary with p50/p90/p99 wall time, CPU, peak RSS, cache hit rates, compiler phases, lint rules, and originating checkout |
 
 Exit codes are stable for scripting: `0` ok, `2` duplicate candidates,
