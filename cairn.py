@@ -866,13 +866,17 @@ class Graph:
                                     for q in self.route_requires[rid])
                  for tgt, rids in self.routes_into.items()}
 
+        unary = {}      # claim -> premises that would each complete it alone
+
         def live_unary(target, req):
             # Established side conditions do not make an equivalence
             # circular.  What matters is the route's unresolved dependency
             # edge, not its historical list of already-proved prerequisites.
-            return any(rid not in self.invalidated
-                       and self.routes[rid].blocked_on == [req]
-                       for rid in self.routes_into.get(target, ()))
+            if target not in unary:
+                blocked = [self.routes[rid].blocked_on for rid in self.routes_into[target]
+                           if rid not in self.invalidated]
+                unary[target] = {reqs[0] for reqs in blocked if len(reqs) == 1}
+            return req in unary[target]
 
         # Depth-first with the path held explicitly: a chain of reductions is
         # as deep as the program is long. Every edge back into the path closes
@@ -894,7 +898,7 @@ class Graph:
                         ring, a = path[depth[q]:], path[-1]
                         if len(ring) == 2 and live_unary(a, q) and live_unary(q, a):
                             continue
-                        if len(ring) > 1000:    # one line, not the program
+                        if len(ring) > 100:     # one line, not the program
                             ring[10:-10] = [f"({len(ring) - 20} more)"]
                         self._found.append((
                             "warning", "cycle", "dependency cycle through claims: "
