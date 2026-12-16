@@ -322,17 +322,23 @@ class FrontmatterError(Exception):
         super().__init__(f"{path}:{line}: {msg}")
 
 
+_WORDS = {"": None, "null": None, "~": None, "true": True, "True": True,
+          "false": False, "False": False}
+_INT_RE = re.compile(r"-?\d+")
+_KEY_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*):(.*)")
+# one match per header line, so a count tells whether every line was understood
+_LINE_RE = re.compile(r"^(?:([A-Za-z_][A-Za-z0-9_-]*):|[ \t]+- |[ \t]+"
+                      r"([A-Za-z_][A-Za-z0-9_-]*):)(.*)$", re.M)
+
+
 def _scalar(tok):
     tok = tok.strip()
-    if tok in ("", "null", "~"):
-        return None
-    if tok in ("true", "True"):
-        return True
-    if tok in ("false", "False"):
-        return False
+    if tok in _WORDS:
+        return _WORDS[tok]
     if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in "\"'":
         return tok[1:-1]
-    if re.fullmatch(r"-?\d+", tok):
+    # \d and isdecimal() agree on every character, ASCII or not
+    if tok[-1].isdecimal() and _INT_RE.fullmatch(tok):
         return int(tok)
     return tok
 
@@ -341,6 +347,8 @@ def _inline_list(tok):
     inner = tok.strip()[1:-1].strip()
     if not inner:
         return []
+    if '"' not in inner and "'" not in inner:
+        return [_scalar(x) for x in inner.split(",")]
     parts, cur, q = [], "", None
     for ch in inner:
         if q:
@@ -359,6 +367,68 @@ def _inline_list(tok):
 
 
 def parse_frontmatter(text, path):
+    """(meta, body) of one document, or FrontmatterError with its line."""
+    # The body is most of the file and the header is a few regular lines, so
+    # find the closing fence without splitting the text. Whatever this path
+    # does not recognise, including every error, is left to _parse_lines.
+    if text.startswith("---\n"):
+        end = text.find("\n---\n", 3)
+        if end >= 0:
+            # An earlier fence, one with whitespace around it, is no header
+            # line, so _parse_header would refuse.
+            meta = _parse_header(text[4:end])
+            if meta is not None:
+                return meta, text[end + 5:].strip("\n")
+    return _parse_lines(text, path)
+
+
+def _parse_header(head):
+    """Meta of a header made only of `key: value`, `key:` + `  - item` and
+    `key:` + `  sub: value` lines; None for anything else."""
+    rows = _LINE_RE.findall(head)
+    if not head or len(rows) != head.count("\n") + 1:
+        return None
+    meta, key, block = {}, None, None
+    for top, sub, rest in rows:
+        rest = rest.strip()
+        if top:
+            if key is not None:
+                meta[key] = block
+                key = block = None
+            if top in meta:
+                return None
+            if not rest:
+                key = top
+                meta[key] = None
+            elif rest[0] == "[":
+                if rest[-1] != "]":
+                    return None
+                meta[top] = _inline_list(rest)
+            elif rest[0] in "{|>&*":
+                return None
+            else:
+                meta[top] = _scalar(rest)
+        elif key is None:
+            return None
+        elif sub:
+            if block is None:
+                block = {}
+            if (block.__class__ is not dict or sub in block or not rest
+                    or (rest[0] == "[" and rest[-1] == "]")):
+                return None
+            block[sub] = _scalar(rest)
+        else:
+            if block is None:
+                block = []
+            if block.__class__ is not list or not rest:
+                return None      # a bare dash is an error, not an empty item
+            block.append(_scalar(rest))
+    if key is not None:
+        meta[key] = block
+    return meta
+
+
+def _parse_lines(text, path):
     lines = text.split("\n")
     if not lines or lines[0].strip() != "---":
         raise FrontmatterError(path, 1, "file must start with '---' frontmatter")
@@ -378,7 +448,7 @@ def parse_frontmatter(text, path):
             continue
         if raw.startswith((" ", "\t")):
             raise FrontmatterError(path, ln, f"unexpected indentation: {raw!r}")
-        m = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*):(.*)$", raw)
+        m = _KEY_RE.fullmatch(raw)
         if not m:
             raise FrontmatterError(path, ln, f"expected 'key: value', got {raw!r}")
         key, rest = m.group(1), m.group(2).strip()
@@ -413,7 +483,7 @@ def parse_frontmatter(text, path):
                 mode = "list"
                 items.append(_scalar(t[2:]))
             else:
-                m2 = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*):(.*)$", t)
+                m2 = _KEY_RE.fullmatch(t)
                 if not m2 or mode == "list":
                     raise FrontmatterError(path, ln2, f"expected '- item' or 'sub: value', got {t!r}")
                 mode = "map"
@@ -583,55 +653,95 @@ def existing_git_objects(repo, objects):
     wanted = list(dict.fromkeys(objects))
     if not wanted:
         return set()
-    proc = subprocess.run(
-        ["git", "-C", repo, "cat-file", "--batch-check"],
-        input="\n".join(wanted) + "\n", capture_output=True, text=True)
+    try:
+        proc = subprocess.run(
+            [_git_program(), "-C", repo, "cat-file", "--batch-check"],
+            input="\n".join(wanted) + "\n", capture_output=True, text=True,
+            close_fds=False)
+    except OSError:
+        return set()
     if proc.returncode != 0:
         return set()
     return {obj for obj, line in zip(wanted, proc.stdout.splitlines())
             if not line.endswith(" missing") and len(line.split()) >= 3}
 
 
+def absent_paths(repo, paths):
+    """The subset of `paths` that os.path.exists() denies under repo. Many
+    artifacts share a few folders, and listing a folder once is far cheaper
+    than one stat for each name in it."""
+    folders, absent = {}, set()
+    for p in dict.fromkeys(paths):
+        folder, _, name = p.rpartition("/")
+        folders.setdefault(folder, []).append((name, p))
+    for folder, group in folders.items():
+        listed = set()
+        if len(group) >= 32 and folder:
+            # A name that is listed exists, unless it is a link to nowhere. One
+            # that is not may still (another case, say), so that one is asked
+            # for; hence a listing too long to be worth finishing is no harm.
+            try:
+                with os.scandir(os.path.join(repo, folder)) as entries:
+                    for entry, _ in zip(entries, range(8 * len(group))):
+                        if not entry.is_symlink():
+                            listed.add(entry.name)
+            except (OSError, ValueError):
+                pass
+        absent.update(p for name, p in group if name not in listed
+                      and not os.path.exists(os.path.join(repo, p)))
+    return absent
+
+
 def lint_nodes(nodes, errors, repo=REPO):
-    pinned = [p for node in nodes.values() for p in node.get_list("artifacts")
-              if isinstance(p, str) and ":" in p
-              and not os.path.exists(os.path.join(repo, p))]
-    existing_pins = existing_git_objects(repo, pinned)
+    cited = {p for node in nodes.values() if "artifacts" in node.meta
+             for p in node.get_list("artifacts") if isinstance(p, str)}
+    absent = absent_paths(repo, cited)
+    # a <rev>:<path> entry pins a file that left the working tree
+    absent -= existing_git_objects(repo, sorted(p for p in absent if ":" in p))
+    title_words = {}
+
+    def words(nid):
+        got = title_words.get(nid)
+        if got is None:
+            got = title_words[nid] = _tokens(nodes[nid].title)
+        return got
 
     def ref(node, key, val, want_kind):
-        if not isinstance(val, str) or not ID_RE.match(val):
+        # an id that names a node is well formed: check that first, it is the
+        # answer nearly every time
+        if isinstance(val, str) and val in nodes:
+            if val == node.id:
+                errors.append(("error", "ref", f"{node.relpath}: {key}: self-reference"))
+            elif nodes[val].kind != want_kind:
+                errors.append(("error", "ref", f"{node.relpath}: {key}: {val} is a {nodes[val].kind}, want a {want_kind}"))
+        elif not isinstance(val, str) or not ID_RE.match(val):
             errors.append(("error", "ref", f"{node.relpath}: {key}: malformed id {val!r}"))
-        elif val not in nodes:
+        else:
             errors.append(("error", "ref", f"{node.relpath}: {key}: unknown node {val}"))
-        elif val == node.id:
-            errors.append(("error", "ref", f"{node.relpath}: {key}: self-reference"))
-        elif nodes[val].kind != want_kind:
-            errors.append(("error", "ref", f"{node.relpath}: {key}: {val} is a {nodes[val].kind}, want a {want_kind}"))
 
     for node in nodes.values():
-        extra = set(node.meta) - ALLOWED_KEYS[node.kind]
-        if extra:
+        meta = node.meta
+        if not ALLOWED_KEYS[node.kind].issuperset(meta):
+            extra = set(meta) - ALLOWED_KEYS[node.kind]
             errors.append(("error", "unknown-key", f"{node.relpath}: unknown keys for {node.kind}: {sorted(extra)}"))
-        for p in node.get_list("artifacts"):
+        for p in node.get_list("artifacts") if "artifacts" in meta else ():
             if not isinstance(p, str):
                 errors.append(("error", "artifact", f"{node.relpath}: malformed artifact entry: {p!r}"))
-                continue
-            if not os.path.exists(os.path.join(repo, p)):
-                # a <rev>:<path> entry pins a file that left the working tree
-                if p not in existing_pins:
-                    errors.append(("error", "artifact", f"{node.relpath}: artifact not found: {p} "
-                                   "(want a working-tree path or a <rev>:<path> pin)"))
-                    continue
+            elif p in absent:
+                errors.append(("error", "artifact", f"{node.relpath}: artifact not found: {p} "
+                               "(want a working-tree path or a <rev>:<path> pin)"))
         if node.kind == "claim":
-            if node.meta.get("root") not in (None, True, False):
+            if meta.get("root") not in (None, True, False):
                 errors.append(("error", "flag", f"{node.relpath}: root must be true/false"))
-            if node.meta.get("goal") not in (None, True, False):
+            if meta.get("goal") not in (None, True, False):
                 errors.append(("error", "flag", f"{node.relpath}: goal must be true/false"))
-            for r in node.get_list("invalidates"):
-                ref(node, "invalidates", r, "route")
-            for c in node.get_list("refuted_by"):
-                ref(node, "refuted_by", c, "claim")
-            df = node.meta.get("distinct_from")
+            if "invalidates" in meta:
+                for r in node.get_list("invalidates"):
+                    ref(node, "invalidates", r, "route")
+            if "refuted_by" in meta:
+                for c in node.get_list("refuted_by"):
+                    ref(node, "refuted_by", c, "claim")
+            df = meta.get("distinct_from")
             if df is not None:
                 if not isinstance(df, dict):
                     errors.append(("error", "distinct-from", f"{node.relpath}: distinct_from must be a map {{claim-id: why}}"))
@@ -642,10 +752,10 @@ def lint_nodes(nodes, errors, repo=REPO):
                         if not why:
                             errors.append(("error", "distinct-from", f"{node.relpath}: distinct_from: {k} needs a reason"))
         else:
-            tgt = node.meta.get("target")
+            tgt = meta.get("target")
             if not isinstance(tgt, str) or tgt not in nodes or nodes[tgt].kind != "claim":
                 errors.append(("error", "target", f"{node.relpath}: target must name an existing claim, got {tgt!r}"))
-            if "requires" not in node.meta:
+            if "requires" not in meta:
                 errors.append(("error", "requires", f"{node.relpath}: requires is mandatory "
                                "(requires: [] asserts a complete direct proof)"))
             reqs = node.get_list("requires")
@@ -659,16 +769,18 @@ def lint_nodes(nodes, errors, repo=REPO):
             # whose prerequisite reads like its target renames the problem
             if (len(reqs) == 1 and reqs[0] in nodes and isinstance(tgt, str)
                     and tgt in nodes):
+                t, u = words(reqs[0]), words(tgt)
+                shared = len(t & u)
+                if shared < 3 or shared / len(t | u) < DUP_LEXICAL:
+                    continue
                 a, b = nodes[reqs[0]], nodes[tgt]
-                t, u = _tokens(a.title), _tokens(b.title)
                 # same wording gates as the duplicate detector, and the same
                 # way to answer once: distinct_from either way settles it
                 answered = (tgt in (a.meta.get("distinct_from") or {})
                             or reqs[0] in (b.meta.get("distinct_from") or {}))
                 opposite = (_negation_signature(a.title + " " + a.id)
                             != _negation_signature(b.title + " " + b.id))
-                if (t and u and not answered and not opposite and len(t & u) >= 3
-                        and len(t & u) / len(t | u) >= DUP_LEXICAL):
+                if not answered and not opposite:
                     errors.append(("warning", "restatement", f"{node.relpath}: prerequisite {reqs[0]} "
                                    f"reads like a restatement of target {tgt}; "
                                    "if the route only renames the problem, replace the "
@@ -5636,9 +5748,235 @@ def generate_site(graph, locks):
 # git helpers (for check/preview --changed)
 # ---------------------------------------------------------------------------
 
+_GIT = None
+
+
+def _git_program():
+    """git by full path, which with close_fds=False lets Python start it by
+    posix_spawn instead of forking a process that may hold a whole graph."""
+    global _GIT
+    if _GIT is None:
+        _GIT = next((path for path in (os.path.join(d, "git")
+                                       for d in os.get_exec_path())
+                     if os.path.isfile(path) and os.access(path, os.X_OK)), "git")
+    return _GIT
+
+
+def _git_env():
+    # Every git call here only reads. `status` would also take index.lock to
+    # save a refreshed index, and make some other agent's commit fail.
+    return dict(os.environ, GIT_OPTIONAL_LOCKS="0")
+
+
 def _git(*argv):
-    return subprocess.run(["git", "-C", REPO] + list(argv),
-                          capture_output=True, text=True)
+    command = [_git_program(), "-C", REPO] + list(argv)
+    try:
+        return subprocess.run(command, capture_output=True, text=True,
+                              close_fds=False, env=_git_env())
+    except OSError as e:          # no git on this machine
+        return subprocess.CompletedProcess(command, 127, "", str(e))
+
+
+class GitStatus:
+    """One `git status` of research/: which nodes differ from HEAD, and which
+    commit HEAD was. It runs beside whatever its caller does until the result
+    is first asked for."""
+
+    def __init__(self):
+        self._proc = self._start("--porcelain=v2", "--branch", "--no-ahead-behind")
+        self._read = False
+
+    @staticmethod
+    def _start(*flags):
+        try:
+            return subprocess.Popen(
+                [_git_program(), "-C", REPO, "status", *flags, "-z", "--", "research"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                close_fds=False, env=_git_env())
+        except OSError:
+            return None
+
+    def _collect(self):
+        if self._read:
+            return
+        self._read = True
+        self._head = self._changed = None    # commit; ids. None: no git here
+        self._before = {}    # id -> where git keeps the file HEAD has of it
+        self._renamed = set()     # ids whose file HEAD has under this name only
+        proc, self._proc = self._proc, None
+        out = proc.communicate()[0] if proc else b""
+        if proc and proc.returncode == 129:       # git older than 2.17
+            proc = self._start("--porcelain")
+            out = b"\0".join(_status_as_v2(proc.communicate()[0].split(b"\0")))
+        if proc is None or proc.returncode != 0:
+            return
+        self._changed = set()
+        records = iter(out.split(b"\0"))
+        for record in records:
+            kind = record[:2]
+            if kind == b"# ":
+                if record.startswith(b"# branch.oid ") and b"(" not in record:
+                    self._head = record[13:].decode()
+            elif kind == b"? ":
+                self._note(record[2:])
+            elif kind == b"1 ":
+                parts = record.split(b" ", 8)
+                self._note(parts[8], parts[6].decode())
+            elif kind == b"2 ":
+                parts = record.split(b" ", 9)
+                self._note(parts[9])
+                source = next(records)
+                if parts[8][:1] == b"R":
+                    self._note(source, parts[6].decode().strip("-"), renamed=True)
+            elif kind == b"u ":
+                self._note(record.split(b" ", 10)[10], "")
+
+    def _note(self, path, blob=None, renamed=False):
+        nid = _node_file(path)
+        if nid is None:
+            return
+        (self._renamed if renamed else self._changed).add(nid)
+        if blob == "":           # HEAD has a version, but this is not its name
+            blob = f"{self._head or 'HEAD'}:research/{nid}.md"
+        if blob and blob.strip("0"):
+            self._before[nid] = blob
+
+    def __getattr__(self, name):
+        if name not in ("head", "changed", "before", "renamed"):
+            raise AttributeError(name)
+        self._collect()
+        return getattr(self, "_" + name)
+
+
+def _node_file(path):
+    """The id a file in the repository would define, None if it is no node."""
+    path = os.fsdecode(path)
+    name = path[9:]
+    if (path.startswith("research/") and name.endswith(".md")
+            and "/" not in name and name not in NON_NODE_FILES):
+        return name[:-3]
+    return None
+
+
+def _status_as_v2(records):
+    """`status --porcelain -z` in the shape of v2, for as much as we read."""
+    records = iter(records)
+    for record in records:
+        code, path = record[:2], record[3:]
+        if code == b"??":
+            yield b"? " + path
+        elif record:
+            yield b"u " + b"- " * 9 + path
+            if b"R" in code or b"C" in code:
+                source = next(records)
+                if b"R" in code:
+                    yield b"2 " + b"- " * 7 + b"R " + path
+                    yield source
+
+
+def _log_groups(window, *revisions):
+    """[[commit time, [paths]], ...] newest first for the latest `window`
+    commits that touched research/, or None when git has no answer."""
+    r = _git("log", "-n", str(window), "--format=%x01%cI",
+             "--name-only", *revisions, "--", "research")
+    if r.returncode != 0:
+        return None
+    groups = []
+    for line in r.stdout.splitlines():
+        if line.startswith("\x01"):
+            groups.append([line[1:], []])
+        elif line and groups:
+            groups[-1][1].append(line)
+    return groups
+
+
+def _shallow_mark():
+    """Changes when `git fetch` deepens the history behind an unchanged HEAD.
+    None when this checkout's git directory is not where we can see it."""
+    if os.environ.get("GIT_DIR") or os.environ.get("GIT_COMMON_DIR"):
+        return None
+    top = REPO
+    while not os.path.lexists(os.path.join(top, ".git")):
+        if os.path.dirname(top) == top:
+            return None
+        top = os.path.dirname(top)
+    folder = os.path.join(top, ".git")
+    try:
+        if not os.path.isdir(folder):         # a linked worktree or submodule
+            with open(folder, encoding="utf-8") as f:
+                folder = os.path.join(top, f.read().partition("gitdir: ")[2].strip())
+        try:
+            with open(os.path.join(folder, "commondir"), encoding="utf-8") as f:
+                folder = os.path.join(folder, f.read().strip())
+        except FileNotFoundError:
+            pass
+        try:
+            st = os.stat(os.path.join(folder, "shallow"))
+        except FileNotFoundError:
+            return [] if os.path.isdir(folder) else None
+        return [st.st_mtime_ns, st.st_size, st.st_ino]
+    except (OSError, ValueError):
+        return None
+
+
+def _history(head, window):
+    """_log_groups() of commit `head`, remembered for the next command.
+
+    The log compares two complete listings of research/ per commit, seconds of
+    work once that folder holds tens of thousands of files. It only changes
+    with HEAD, and a HEAD that merely moved forward in a straight line needs
+    just the new commits put in front of the old."""
+    path = os.path.join(CACHE_DIR, "history.json")
+    mark, old, groups = _shallow_mark(), None, None
+    if mark is not None:
+        try:
+            with open(path, encoding="utf-8") as f:
+                key, old, groups = json.load(f)
+            if key != [1, window, mark]:
+                old = groups = None
+        except (OSError, ValueError, TypeError):
+            old = groups = None
+    if old == head:
+        return groups
+    if groups is not None:
+        chain = _git("rev-list", "--parents", "-n", str(window + 1), f"{old}..{head}")
+        links = [line.split() for line in chain.stdout.splitlines()]
+        after = [link[1:] for link in links]
+        if (chain.returncode == 0 and 0 < len(links) <= window
+                and after == [[link[0]] for link in links[1:]] + [[old]]):
+            new = _log_groups(window, f"{old}..{head}")
+            groups = None if new is None else (new + groups)[:window]
+        else:
+            groups = None
+    if groups is None:
+        groups = _log_groups(window, head)
+    if groups is not None and mark is not None:
+        tmp = None
+        try:
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix="history-", suffix=".tmp", dir=CACHE_DIR)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps([[1, window, mark], head, groups],
+                                   separators=(",", ":")))
+            os.replace(tmp, path)
+        except OSError:              # a read-only checkout still gets its answer
+            if tmp is not None and os.path.exists(tmp):
+                os.unlink(tmp)
+    return groups
+
+
+def _touched_paths(graph, window):
+    """(ids with uncommitted changes, {path: stamp} or None outside git)."""
+    status = getattr(graph, "git_status", None) or GitStatus()
+    groups = (_history(status.head, window)
+              if status.head and status.changed is not None else None)
+    if groups is None:
+        return status.changed or set(), None
+    hist = {}
+    for stamp, paths in groups:
+        for path in paths:
+            hist.setdefault(path, stamp)
+    return status.changed, hist
 
 
 def recent_touch_stamps(graph, window=300):
@@ -5649,23 +5987,18 @@ def recent_touch_stamps(graph, window=300):
     work. Uncommitted nodes sort first. Filesystem mtimes are used only outside
     a git checkout, where there is no portable history to consult.
     """
-    hist, stamp = {}, None
-    r = _git("log", "-n", str(window), "--format=%x01%cI",
-             "--name-only", "--", "research")
-    for line in (r.stdout.splitlines() if r.returncode == 0 else []):
-        if line.startswith("\x01"):
-            stamp = line[1:]
-        elif line and stamp:
-            hist.setdefault(line, stamp)
+    return _touch_stamps(graph, *_touched_paths(graph, window))
 
-    pending = changed_research_files() or set()
+
+def _touch_stamps(graph, pending, hist):
     out = {}
     for n in graph.nodes.values():
         if n.id in pending:
             out[n.id] = "9999"
-        elif n.relpath in hist:
-            out[n.id] = hist[n.relpath]
-        elif r.returncode != 0:
+        elif hist is not None:
+            if n.relpath in hist:
+                out[n.id] = hist[n.relpath]
+        else:
             try:
                 out[n.id] = time.strftime("%Y-%m-%dT%H:%M:%S",
                                           time.localtime(os.path.getmtime(n.path)))
@@ -5688,59 +6021,129 @@ def recently_touched(graph, limit=8):
     section then prints the alphabetically-last nodes as the latest work, in
     every checkout, and nothing about it looks wrong.
     """
-    stamps = recent_touch_stamps(graph)
-    today = time.strftime("%Y-%m-%d")
-    dated = [n for n in graph.nodes.values() if n.id in stamps]
-    ordered = sorted(dated, key=lambda n: (stamps[n.id], n.id),
-                     reverse=True)[:limit]
-    return [(today if stamps[n.id] == "9999" else stamps[n.id][:10], n)
-            for n in ordered]
+    import heapq
+    today, nodes = time.strftime("%Y-%m-%d"), graph.nodes
+    pending, hist = _touched_paths(graph, 300)
+    some = next(iter(nodes.values()), None)
+    if hist is None or some is None or some.relpath != f"research/{some.id}.md":
+        by_stamp = {}
+        for nid, stamp in _touch_stamps(graph, pending, hist).items():
+            by_stamp.setdefault(stamp, []).append(nid)
+    else:
+        # `limit` nodes are wanted out of all of them, so look up the few
+        # paths the history names rather than every node in the history
+        by_stamp = {"9999": [nid for nid in pending if nid in nodes]}
+        for path, stamp in hist.items():
+            if path.endswith(".md"):
+                nid = path[9:-3]
+                if nid in nodes and nid not in pending:
+                    by_stamp.setdefault(stamp, []).append(nid)
+    newest = []
+    for stamp in sorted(by_stamp, reverse=True):
+        newest += [(today if stamp == "9999" else stamp[:10], nodes[nid]) for nid
+                   in heapq.nlargest(limit - len(newest), by_stamp[stamp])]
+        if len(newest) >= limit:
+            break
+    return newest
 
 
 def changed_research_files():
     """Ids of research/*.md changed vs HEAD (staged, unstaged, untracked)."""
-    out = set()
-    r = _git("status", "--porcelain", "--", "research")
-    if r.returncode != 0:
-        return None
-    for line in r.stdout.splitlines():
-        p = line[3:].split(" -> ")[-1].strip().strip('"')
-        if (p.startswith("research/") and p.endswith(".md")
-                and "/" not in p[len("research/"):-3]
-                and os.path.basename(p) not in NON_NODE_FILES):
-            out.add(os.path.basename(p)[:-3])
-    return out
+    return GitStatus().changed
 
 
-def head_graph():
-    """Compile the graph as of HEAD (empty if research/ not committed yet)."""
-    r = _git("ls-tree", "-r", "--name-only", "HEAD", "--", "research")
-    os.makedirs(STATE_DIR, exist_ok=True)
-    tmp = tempfile.mkdtemp(prefix="head-", dir=STATE_DIR)
-    if r.returncode == 0:
-        want = [p for p in r.stdout.splitlines()
-                if p.endswith(".md") and os.path.basename(p) not in NON_NODE_FILES
-                and "/" not in p[len("research/"):]]
-        # One `git cat-file --batch` for the whole tree. A `git show` per node
-        # meant ~900 process spawns, which is the entire reason preview ran a
-        # hundred times slower than every other command — and why the loop
-        # step it implements got skipped.
-        for path, blob in _cat_file_batch([f"HEAD:{p}" for p in want], want):
-            with open(os.path.join(tmp, os.path.basename(path)), "wb") as f:
-                f.write(blob)
-    graph, errors = compile_graph(research_dir=tmp, repo=REPO)
-    return graph, errors, tmp
+# What Graph derives anything from. A node whose other lines changed — title,
+# body, artifacts — leaves every status in the graph as it was.
+SOLVED_KEYS = ("kind", "target", "requires", "invalidates", "refuted_by",
+               "root", "goal")
 
 
-def _cat_file_batch(revs, paths):
+def _same_relations(a, b):
+    # repr, because 1 == True but only one of them marks a root
+    return b is not None and all(
+        repr(a.meta.get(k)) == repr(b.meta.get(k)) for k in SOLVED_KEYS)
+
+
+def _unsolved(node):
+    """A copy sharing the parse, for a second Graph to write its results on."""
+    node.meta           # if that is yet to be read, once will do for both
+    twin = Node.__new__(Node)
+    twin.__dict__.update(node.__dict__)
+    twin.status, twin.reachable = None, False
+    twin.status_reasons, twin.blocked_on = [], []
+    return twin
+
+
+def _baseline(current, kept, fetched):
+    """The graph of `current`'s nodes named in `kept` plus the nodes `fetched`
+    from HEAD: `current` itself when the two are bound to solve alike, so only
+    statuses and relations may be read from it, not titles or bodies."""
+    if (len(kept) + len(fetched) == len(current.nodes)
+            and all(_same_relations(node, current.nodes.get(nid))
+                    for nid, node in fetched.items())):
+        return current
+    nodes = {nid: _unsolved(current.nodes[nid]) for nid in kept}
+    nodes.update(fetched)
+    # The order of the files, not of the ids ("a-b.md" < "a.md"): the first
+    # route to establish a claim is the one that gets the credit.
+    nodes = dict(sorted(nodes.items(), key=lambda item: item[0] + ".md"))
+    errors = []
+    graph = Graph(nodes, errors, REPO)
+    graph.compile_errors, graph.source_manifest = list(errors), None
+    graph.cache_hit = False
+    return graph
+
+
+def _parse_blobs(objects):
+    """{id: Node} for {id: object name}, of those that are there and parse."""
+    nodes = {}
+    for nid, blob in _cat_file_batch(list(objects.values()), list(objects)):
+        text = blob.decode("utf-8")
+        if "\r" in text:         # as open() reads the working tree
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+        load_node_text(text, os.path.join(RESEARCH_DIR, nid + ".md"), nodes, [], REPO)
+    return nodes
+
+
+def head_graph(current=None, status=None):
+    """The graph as of HEAD (empty if research/ is not committed yet), or
+    `current` where it would solve alike: see _baseline."""
+    status = status or GitStatus()
+    if current is None:
+        current, _ = compile_graph(use_cache=False)
+    tree = next(_cat_file_batch([f"{status.head}:research"], ["tree"], b"tree"),
+                None) if status.head else None
+    kept, wanted = [], {}
+    if tree is not None:
+        # raw tree: "<mode> <name>\0" and the object's name in binary
+        width = len(status.head) // 2
+        entry = re.compile(rb"(\d+) ([^\0]+)\0(.{%d})" % width, re.S)
+        dirty = status.changed | status.renamed
+        for mode, name, blob in entry.findall(tree[1]):
+            nid = _node_file(b"research/" + name)
+            if nid is None or mode in (b"40000", b"160000"):
+                continue
+            # (what HEAD has of a link is its target's name, not the text)
+            if nid in current.nodes and nid not in dirty and mode != b"120000":
+                kept.append(nid)
+            else:
+                wanted[nid] = blob.hex()
+    return _baseline(current, kept, _parse_blobs(wanted))
+
+
+def _cat_file_batch(revs, paths, kind=b"blob"):
     """(path, bytes) for each rev, over a single git process. The batch
     protocol is `<sha> <type> <size>\\n<size bytes>\\n` per request, or a
     single line ending in `missing` when the object is not there."""
     if not revs:
         return
-    proc = subprocess.run(["git", "-C", REPO, "cat-file", "--batch"],
-                          input="\n".join(revs).encode() + b"\n",
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        proc = subprocess.run([_git_program(), "-C", REPO, "cat-file", "--batch"],
+                              input="\n".join(revs).encode() + b"\n",
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              close_fds=False, env=_git_env())
+    except OSError:
+        return
     if proc.returncode != 0:
         return
     out, at = proc.stdout, 0
@@ -5750,43 +6153,32 @@ def _cat_file_batch(revs, paths):
             return
         header = out[at:nl].split()
         at = nl + 1
-        if len(header) < 3:      # "<rev> missing"
+        if len(header) < 3 or not header[2].isdigit():      # "<rev> missing"
             continue
         size = int(header[2])
-        yield path, out[at:at + size]
+        if header[1] == kind:
+            yield path, out[at:at + size]
         at += size + 1           # trailing newline git adds after each blob
 
 
-def previous_graph(changed_ids):
-    """Compile the graph as of HEAD, cheaply: seed a scratch dir from the
-    working tree and re-fetch only the changed files from HEAD (one
-    `git show` per changed file instead of one per node). Returns None
-    when git is unavailable or the change set is degenerate."""
+def previous_graph(changed_ids, current=None, status=None):
+    """The graph before the uncommitted changes to `changed_ids`: `current`
+    with those files as HEAD has them. Returns None when git is unavailable or
+    the change set is degenerate, and `current` itself where it would solve
+    alike: see _baseline."""
     if changed_ids is None or not changed_ids or len(changed_ids) > 200:
         return None
-    os.makedirs(STATE_DIR, exist_ok=True)
-    tmp = tempfile.mkdtemp(prefix="prev-", dir=STATE_DIR)
-    try:
-        try:
-            names = os.listdir(RESEARCH_DIR)
-        except OSError:
-            return None
-        for f in names:
-            if (not f.endswith(".md") or f in NON_NODE_FILES
-                    or f[:-3] in changed_ids):
-                continue
-            src = os.path.join(RESEARCH_DIR, f)
-            if os.path.isfile(src):
-                shutil.copy(src, os.path.join(tmp, f))
-        for cid in changed_ids:
-            show = _git("show", f"HEAD:research/{cid}.md")
-            if show.returncode == 0:
-                with open(os.path.join(tmp, cid + ".md"), "w", encoding="utf-8") as f:
-                    f.write(show.stdout)
-        graph, _ = compile_graph(research_dir=tmp, repo=REPO)
-        return graph
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    if current is None:
+        current, _ = compile_graph(use_cache=False)
+    if status is None:
+        before = {nid: f"HEAD:research/{nid}.md" for nid in changed_ids}
+        dirty = changed_ids
+    else:
+        # a renamed file existed too, under the name it no longer has
+        before, dirty = status.before, changed_ids | status.renamed
+    return _baseline(current, [nid for nid in current.nodes if nid not in dirty],
+                     _parse_blobs({nid: before[nid] for nid in sorted(dirty)
+                                   if nid in before}))
 
 
 def remaining_cost(graph, assume=frozenset()):
@@ -5848,9 +6240,10 @@ def kinetic_delta(old, new):
     d = {"established": sorted(new.established - old.established),
          "refuted": sorted(new.refuted - old.refuted),
          "last_missing": [], "invalidated": [], "plan_cost": []}
-    for rid, r in sorted(new.routes.items()):
-        if r.status != "OPEN" or len(r.blocked_on) != 1:
-            continue
+    if old is new:
+        return d
+    for rid, r in sorted((rid, r) for rid, r in new.routes.items()
+                         if r.status == "OPEN" and len(r.blocked_on) == 1):
         o = old.routes.get(rid)
         if o is None:
             d["last_missing"].append(
@@ -5879,6 +6272,7 @@ def kinetic_delta(old, new):
 
 ATTEMPTS_HEADING = re.compile(r"^\s{0,3}#{2,6}\s*(attempts?|attack log)\b.*$",
                               re.I | re.M)
+ANY_HEADING = re.compile(r"^\s{0,3}#{1,6}\s", re.M)
 
 
 def missing_attempts(body):
@@ -5887,7 +6281,7 @@ def missing_attempts(body):
     if not m:
         return True
     rest = body[m.end():]
-    nxt = re.search(r"^\s{0,3}#{1,6}\s", rest, flags=re.M)
+    nxt = ANY_HEADING.search(rest)
     content = rest[:nxt.start()] if nxt else rest
     return not content.strip()
 
@@ -5971,10 +6365,22 @@ def write_outputs(graph):
                  generate_frontier_md(graph, all_locks()))
 
 
+def nearest_reachable(graph, ids):
+    """[{id, nearest_reachable}] for lane tops that no live path reaches."""
+    index = globals().get("TitleIndex")       # one index for all the lookups
+    claims = index(graph.claims) if index and ids else graph.claims
+    return [{"id": cid, "nearest_reachable": [m.id for _, m in similar_nodes(
+                graph.claims[cid].title, claims, limit=4, threshold=0.2,
+                exclude={cid}, min_overlap=1) if m.reachable][:2]}
+            for cid in ids]
+
+
 def cmd_check(args):
+    status = GitStatus()         # runs while the graph compiles
     graph, errors = compile_graph(use_cache=False)
+    graph.git_status = status    # the same answer for FRONTIER.md
     graph_valid = not any(sev == "error" for sev, _, _ in errors)
-    changed = changed_research_files()
+    changed = status.changed
     only = None
     git_warning = False
     if args.changed:
@@ -5993,7 +6399,8 @@ def cmd_check(args):
     # `previous_graph` deliberately returns None for that case because there
     # is no delta to compile, but lint transitions must distinguish it from
     # git being unavailable.
-    prev = ((graph if changed == set() else previous_graph(changed))
+    prev = ((graph if changed == set()
+             else previous_graph(changed, graph, status))
             if graph_valid else None)
     previous_dead = set(prev.dead_work) if prev is not None else set()
     newly_dead = sorted(set(graph.dead_work) - previous_dead)
@@ -6028,13 +6435,12 @@ def cmd_check(args):
 
     # Only the lane tops: reconnecting one carries its dependents with it, so
     # listing the dependents too is the same fix printed several times.
-    detached_hints = []
-    if graph_valid and graph.detached_tops:
-        for cid in graph.detached_tops:
-            near = [m.id for _, m in similar_nodes(
-                graph.claims[cid].title, graph.claims, limit=4, threshold=0.2,
-                exclude={cid}, min_overlap=1) if m.reachable][:2]
-            detached_hints.append({"id": cid, "nearest_reachable": near})
+    # Finding neighbours is the expensive part, so only for tops that will be
+    # printed: every one under --json, else the first few new ones.
+    n_detached = len(newly_detached) if graph_valid else 0
+    detached_hints = nearest_reachable(graph, (
+        graph.detached_tops if args.json else newly_detached[:HINT_LIMIT])
+        if graph_valid else ())
 
     # momentum, printed while the author's context is still loaded
     delta = kinetic_delta(prev, graph) if graph_valid and prev is not None else None
@@ -6045,12 +6451,18 @@ def cmd_check(args):
     # to notice, right now
     compose_hints = []
     if new_open:
-        vecs = semantic_vectors(graph.claims)
+        search = globals().get("nearest_established")
+        if search is not None:
+            found = search(graph, new_open, limit=3, floor=0.12)
+        else:
+            vecs, found = semantic_vectors(graph.claims), {}
+            for cid in new_open:
+                near = sorted(((cosine(vecs[cid], vecs[oid]), oid)
+                               for oid in graph.established if oid != cid),
+                              reverse=True)[:3]
+                found[cid] = [(s, o) for s, o in near if s >= 0.12]
         for cid in new_open:
-            near = sorted(((cosine(vecs[cid], vecs[oid]), oid)
-                           for oid in graph.established if oid != cid),
-                          reverse=True)[:3]
-            near = [(s, o) for s, o in near if s >= 0.12]
+            near = found.get(cid)
             if near:
                 compose_hints.append({
                     "id": cid,
@@ -6104,19 +6516,17 @@ def cmd_check(args):
     if git_warning:
         print("WARNING: git unavailable; checking everything", file=sys.stderr)
     report_errors(errors, fail_on_warning=args.strict)
-    new_detached_hints = [hint for hint in detached_hints
-                          if hint["id"] in newly_detached]
-    if new_detached_hints:
+    if n_detached:
         print("to reconnect a lane: add a route from a reachable claim to its "
               "top, or mark the top root: true if it is a genuine program "
               "target. nearest reachable claims by similarity:", file=sys.stderr)
-        for hint in new_detached_hints[:HINT_LIMIT]:
+        for hint in detached_hints:
             near = hint["nearest_reachable"]
             print(f"  {hint['id']}" +
                   (f" ~ {', '.join(near)}" if near else " ~ (none)"),
                   file=sys.stderr)
-        if len(new_detached_hints) > HINT_LIMIT:
-            print(f"  ... and {len(new_detached_hints) - HINT_LIMIT} more "
+        if n_detached > HINT_LIMIT:
+            print(f"  ... and {n_detached - HINT_LIMIT} more "
                   "(`cairn check --json` for all)", file=sys.stderr)
     if delta and any(delta.values()):
         print("unlocked by this change:")
@@ -6147,9 +6557,9 @@ def cmd_check(args):
 
 
 def cmd_preview(args):
-    old, _, tmp = head_graph()
-    shutil.rmtree(tmp, ignore_errors=True)
+    status = GitStatus()         # runs while the graph compiles
     new, errors = compile_graph(use_cache=False)
+    old = head_graph(new, status)
     L = ["PROPOSED GRAPH CHANGE (working tree vs HEAD)", ""]
     delta = {"added": [], "removed": [], "status_changed": [], "dup_warnings": [],
              "direct_proof_assertions": [], "frontier_added": [], "frontier_removed": []}
@@ -6168,11 +6578,12 @@ def cmd_preview(args):
         delta["removed"].append(nid)
         L.append(f"- {nid}  [{old.nodes[nid].kind}] {old.nodes[nid].title}")
     L += ["", "Derived consequences:"]
-    for nid in sorted(set(new.nodes) & set(old.nodes)):
-        a, b = old.nodes[nid].status, new.nodes[nid].status
-        if a != b:
-            delta["status_changed"].append({"id": nid, "from": a, "to": b})
-            L.append(f"  {nid}: {a} -> {b}")
+    moved = [] if old is new else [
+        (nid, old.nodes[nid].status, n.status) for nid, n in new.nodes.items()
+        if nid in old.nodes and old.nodes[nid].status != n.status]
+    for nid, a, b in sorted(moved):
+        delta["status_changed"].append({"id": nid, "from": a, "to": b})
+        L.append(f"  {nid}: {a} -> {b}")
     delta["frontier_added"] = sorted(set(new.frontier) - set(old.frontier))
     delta["frontier_removed"] = sorted(set(old.frontier) - set(new.frontier))
     L += [f"  new frontier hole: {c}" for c in delta["frontier_added"]]
