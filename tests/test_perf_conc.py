@@ -271,7 +271,7 @@ class CommandLine(unittest.TestCase):
     def test_plain_calls_parse_as_argparse_would(self):
         words = ["--json", "--limit", "5", "--budget", "--ttl", "45m", "a", "b c", "--notes",
                  "--similar", "--goal", "--flat", "--tail", "--port", "--serve", "", "-5",
-                 "--changed", "--strict", "--", "--lim", "--limit=3", "-h", "-"]
+                 "--changed", "--all-hints", "--strict", "--", "--lim", "--limit=3", "-h", "-"]
         names = [n for name, aliases, _, _ in cairn.COMMAND_LINE for n in (name, *aliases)]
         r, plain = random.Random(0), 0
         calls = [[n, *extra] for n in names for extra in ([], ["a"], ["a", "--json"], ["--json", "a"])]

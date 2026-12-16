@@ -150,7 +150,8 @@ is the index every command reads, `nodes-*.dat` the log of parsed files behind
 it. Any command brings the cache up to date, reading only the files that
 changed; `check` lints and solves afresh every time. A new clone starts from
 what another clone has parsed (kept in the program's state directory). All of
-it is safe to delete, and a damaged or missing cache only costs time.
+it, `.cairn/cache/` included, may be deleted at any time: a damaged or missing
+cache only costs time.
 
 ## The CLI
 
@@ -158,7 +159,7 @@ Read-only over canonical files and deliberately small — twelve commands:
 
 | Command | What it does |
 |---|---|
-| `check` · `build` | compile + lint + duplicate detection; refresh `FRONTIER.md`. `--changed`: duplicates are errors for files changed vs HEAD · `--strict`: fail on warnings · `--json`: all findings and inactive lanes |
+| `check` · `build` | compile + lint + duplicate detection; refresh `FRONTIER.md`. `--changed`: duplicates are errors for files changed vs HEAD · `--strict`: fail on warnings · `--json`: all findings and inactive lanes · `--all-hints`: name similar established claims for every new open claim, not just the first ten (slow) |
 | `preview` | derived-state delta of the working tree vs HEAD, *before* you commit |
 | `status` | one screen: counts, goals, goal-cone frontier, active locks |
 | `frontier` | open holes **grouped by the goals they serve**, necessity first, with the path each hole unblocks. `--goal <id>`: one cone (works for any claim, not just goals) · `--flat`: ungrouped impact-ranked list |
@@ -294,7 +295,9 @@ loop each worker runs:
    committing. A new `requires: []` route is flagged loudly: you are
    asserting a complete proof.
 5. `cairn check --changed` — duplicates involving your changed files
-   are hard errors; everything else compiles.
+   are hard errors; everything else compiles. Use this one for your own
+   edits: a plain `check` compares every claim with every other, which is
+   more work and memory than many agents on one machine should each spend.
 6. Commit the Markdown. Locks expire on their own; mathematical history
    never contains scheduler state.
 
@@ -485,6 +488,25 @@ smoke test.)
 - **Scheduler state (claims, telemetry) is never committed.**
 - **No third-party dependencies.** One file, boring formats (Markdown +
   restricted YAML frontmatter, JSON out).
+
+## Changes
+
+**2.14.1** — `check` looks for similar established claims for the first ten new
+open claims only, and for none when more than 200 files changed. It says how
+many it left out (`compose_hints_omitted` under `--json`); `--all-hints` looks
+for all of them.
+
+**2.14.0** — commands on a large graph take a fraction of the time. Answers that
+change:
+
+- A route whose file has an error no longer counts as a proof. It is
+  `INVALIDATED` until the file is repaired, so a graph with such routes can show
+  **fewer established claims** than before.
+- `A ⟺ B` is no longer reported as circular once other premises of the two
+  routes are proved.
+- `check` and `preview` compare with exactly what HEAD holds, also after
+  renames, with untracked files and with more than 200 changed files.
+- A malformed node is shown with its error instead of crashing the command.
 
 ## License
 

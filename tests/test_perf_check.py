@@ -395,6 +395,53 @@ class RepositoryTests(unittest.TestCase):
         self.assertEqual(10, said.count("  newlane"))
         self.assertIn("... and 2 more", said)
 
+    def test_a_batch_of_new_holes_costs_a_fixed_number_of_lookups(self):
+        # Each lookup reads every established claim. Counted, not timed.
+        self.claim("known", "root: true\n", "sofic amenable group bound")
+        self.route("proof", "known")
+        self.git("init", "-q")
+        cairn, asked = load_cairn(self.root), []
+        lookup = cairn.nearest_established
+
+        def counted(graph, ids, **kw):
+            asked.extend(ids)
+            return lookup(graph, ids, **kw)
+
+        def check(*options):
+            asked.clear()
+            out = io.StringIO()
+            with mock.patch.object(cairn, "nearest_established", counted), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                cairn.cmd_check(cairn._plain_args(["check", *options]))
+            return out.getvalue(), len(asked)
+
+        def holes(first, last):
+            for i in range(first, last):
+                self.claim(f"hole{i:03}", title=f"sofic amenable field {i}")
+
+        for has_head in (False, True):       # before the first commit, and after
+            with self.subTest(has_head=has_head):
+                if has_head:
+                    self.commit()
+                start = 500 * has_head
+                holes(start, start + 12)
+                said, n = check()
+                self.assertEqual(10, n)
+                self.assertIn("... and 2 more new open claim(s) were not compared", said)
+                self.assertEqual(12, said.count("parks a hole"))
+                holes(start + 12, start + 400)
+                said, n = check()
+                self.assertEqual(0, n)
+                self.assertIn("so 400 new open claim(s) were not compared", said)
+                self.assertEqual(400, said.count("parks a hole"))
+                payload = json.loads(check("--json")[0])
+                self.assertEqual(([], 400), (payload["compose_hints"],
+                                             payload["compose_hints_omitted"]))
+                self.assertEqual(0, len(asked))
+                payload, n = check("--json", "--all-hints")
+                self.assertEqual(400, n)
+                self.assertEqual(0, json.loads(payload)["compose_hints_omitted"])
+
 
 class SourceTests(unittest.TestCase):
     def test_no_top_level_name_is_defined_twice(self):

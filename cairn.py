@@ -295,7 +295,7 @@ NON_NODE_FILES = {"README.md", "FRONTIER.md"}
 KINDS = ("claim", "route")
 CACHE_FORMAT = 3
 
-__version__ = "2.14.0"
+__version__ = "2.14.1"
 
 EXIT_OK, EXIT_DUP, EXIT_LEASE, EXIT_INVALID, EXIT_USAGE = 0, 2, 3, 4, 64
 
@@ -3395,6 +3395,7 @@ def _negation_signature(text):
 DUP_LEXICAL, DUP_MEANING = 0.6, 0.25
 
 HINT_LIMIT = 10  # a wall of hints is read as one hint and then skipped
+BATCH_LIMIT = 200  # more changed files than this are an import, not an edit
 
 
 def _similar_titles(claims, only_ids):
@@ -8159,20 +8160,25 @@ def cmd_check(args):
 
     # the compose check: a fresh hole next to established claims is often
     # already decided by them — the author is the one person positioned
-    # to notice, right now
+    # to notice, right now. Each new hole is held against every established
+    # claim, so a batch gets a few lookups and an import none.
+    batch = len(changed or ()) > BATCH_LIMIT
+    asked = (new_open if args.all_hints else [] if batch
+             else new_open[:HINT_LIMIT])
+    n_unasked = len(new_open) - len(asked)
     compose_hints = []
-    if new_open:
+    if asked:
         search = globals().get("nearest_established")
         if search is not None:
-            found = search(graph, new_open, limit=3, floor=0.12)
+            found = search(graph, asked, limit=3, floor=0.12)
         else:
             vecs, found = semantic_vectors(graph.claims), {}
-            for cid in new_open:
+            for cid in asked:
                 near = sorted(((cosine(vecs[cid], vecs[oid]), oid)
                                for oid in graph.established if oid != cid),
                               reverse=True)[:3]
                 found[cid] = [(s, o) for s, o in near if s >= 0.12]
-        for cid in new_open:
+        for cid in asked:
             near = found.get(cid)
             if near:
                 compose_hints.append({
@@ -8217,6 +8223,7 @@ def cmd_check(args):
                 "plan_cost": delta["plan_cost"] if delta else [],
             },
             "compose_hints": compose_hints,
+            "compose_hints_omitted": n_unasked,
             "outputs_written": graph_valid,
         }
         if git_warning:
@@ -8258,6 +8265,11 @@ def cmd_check(args):
               + ", ".join(f"{row['id']} ({row['similarity']:.2f})"
                           for row in hint["near_established"])
               + " — check whether they already decide it")
+    if n_unasked:
+        print((f"note: {len(changed)} files changed, so {n_unasked}" if batch
+               else f"  ... and {n_unasked} more")
+              + " new open claim(s) were not compared with the established "
+              "ones (`cairn check --all-hints` compares every one)")
     if graph_valid:
         print(f"compiled {len(graph.claims)} claims + {len(graph.routes)} routes -> "
               f".cairn/cache/graph.json, research/FRONTIER.md"
@@ -8972,6 +8984,8 @@ COMMAND_LINE = (
      (_JSON,
       ("--changed", dict(_FLAG, help="duplicates and unattacked new holes are errors "
                                      "for files changed vs HEAD")),
+      ("--all-hints", dict(_FLAG, help="look for similar established claims for every "
+                                       "new open claim, however many (slow)")),
       ("--strict", dict(_FLAG, help="fail on warnings")))),
     ("preview", (), "research-state delta of the working tree vs HEAD", (_JSON,)),
     ("status", (), "one-screen program state: goals, frontier, locks", (_JSON,)),
@@ -9019,10 +9033,13 @@ def _plain_args(argv):
     if spec is None:
         return None
     values, options, slot = {"cmd": argv[0]}, {}, None
+
+    def key(option):             # where argparse puts it
+        return option[2:].replace("-", "_")
     for name, how in spec:
         if name.startswith("--"):
             options[name] = how
-            values[name[2:]] = False if how.get("action") else how.get("default")
+            values[key(name)] = False if how.get("action") else how.get("default")
         else:
             slot = (name, how.get("nargs"))
     words, i, last = [], 1, 0
@@ -9031,13 +9048,13 @@ def _plain_args(argv):
         if a in options:
             how = options[a]
             if how.get("action"):
-                values[a[2:]] = True
+                values[key(a)] = True
             else:
                 i += 1
                 if i == len(argv) or argv[i].startswith("-"):
                     return None
                 try:
-                    values[a[2:]] = how.get("type", str)(argv[i])
+                    values[key(a)] = how.get("type", str)(argv[i])
                 except ValueError:
                     return None
         elif a.startswith("-") or (words and last != i - 1):
