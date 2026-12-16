@@ -121,8 +121,11 @@ import json
 import os
 import re
 import resource
+import struct
 import sys
 import time
+import zlib
+from array import array
 from types import SimpleNamespace
 
 
@@ -288,7 +291,7 @@ def telemetry_path():
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,63}$")
 NON_NODE_FILES = {"README.md", "FRONTIER.md"}
 KINDS = ("claim", "route")
-CACHE_FORMAT = 2
+CACHE_FORMAT = 3
 
 __version__ = "2.13.0"
 
@@ -433,12 +436,32 @@ def parse_frontmatter(text, path):
 # Loading + linting
 # ---------------------------------------------------------------------------
 
+_RELDIR = {}      # (directory, root) -> relative directory
+
+
+def _relpath(path, root):
+    """os.path.relpath, resolving each directory once instead of each file."""
+    head, tail = os.path.split(path)
+    rel = _RELDIR.get((head, root))
+    if rel is None:
+        rel = _RELDIR[head, root] = os.path.relpath(head or os.curdir, root)
+    return tail if rel == os.curdir else os.path.join(rel, tail)
+
+
 class Node:
+    # Every command builds every node, so one that comes from the compile
+    # cache starts with id, kind and title; `__getattr__` runs only for an
+    # attribute that is not there yet, fetches it and stores it, after which
+    # it is an ordinary attribute.
+    _src = None
+    status = None
+    reachable = False
+
     def __init__(self, meta, body, path, kind, relroot):
         self.meta = meta
         self.body = body
         self.path = path
-        self.relpath = os.path.relpath(path, relroot)
+        self.relpath = _relpath(path, relroot)
         self.id = meta.get("id")
         self.kind = kind
         self.title = meta.get("title") or "(untitled)"
@@ -446,10 +469,34 @@ class Node:
         self.status_reasons = []
         self.blocked_on = []
         self.reachable = False
+        self.sig = None      # (name, mtime_ns, size, ino) of the file read
+
+    def __getattr__(self, name):
+        if name in ("status_reasons", "blocked_on"):
+            value = []
+        elif self._src is not None and name in ("meta", "body", "sig", "path",
+                                                "relpath"):
+            value = self._src.fetch(self, name)
+        else:
+            raise AttributeError(
+                f"{type(self).__name__!r} object has no attribute {name!r}")
+        setattr(self, name, value)
+        return value
 
     def get_list(self, key):
         v = self.meta.get(key)
         return v if isinstance(v, list) else ([] if v is None else [v])
+
+
+def prefetch_bodies(nodes):
+    """Load many bodies with a few large reads; call before touching them."""
+    waiting = {}
+    for node in (nodes.values() if isinstance(nodes, dict) else nodes):
+        src = getattr(node, "_src", None)
+        if src is not None and "body" not in node.__dict__:
+            waiting.setdefault(id(src), (src, []))[1].append(node)
+    for src, wanted in waiting.values():
+        src.load(wanted, "body")
 
 
 def load_node_text(text, path, nodes, errors, relroot=REPO):
@@ -482,6 +529,42 @@ def load_node_text(text, path, nodes, errors, relroot=REPO):
     nodes[nid] = node
 
 
+def _read_source(path):
+    """(text, raw bytes, stat) of one source file. The stat is None when the
+    file may still differ from what was read without its signature showing
+    it: it changed during the read, or so recently that a second write could
+    land on the same clock tick."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        st, now = os.fstat(fd), time.time_ns()
+        parts = [os.read(fd, st.st_size + 1)]
+        while parts[-1] and sum(map(len, parts)) != st.st_size:
+            parts.append(os.read(fd, 1 << 20))
+        end = os.fstat(fd)
+    finally:
+        os.close(fd)
+    raw = b"".join(parts)
+    text = raw.decode("utf-8")
+    if "\r" in text:      # what open() does to newlines
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if (_signature("", st) != _signature("", end) or len(raw) != st.st_size
+            or not _settled(st.st_mtime_ns, now)):
+        st = None
+    return text, raw, st
+
+
+def _signature(name, st):
+    return (name, st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def _settled(mtime_ns, now_ns):
+    """False while another write could still get this same mtime. Linux
+    stamps files from a clock that ticks every 1-10 ms; a whole number of
+    seconds means a filesystem that keeps nothing finer (FAT: two)."""
+    tick = 2_000_000_000 if mtime_ns % 1_000_000_000 == 0 else 20_000_000
+    return not 0 <= now_ns - mtime_ns < tick
+
+
 def load_nodes(errors, research_dir=RESEARCH_DIR, relroot=REPO):
     nodes = {}
     if not os.path.isdir(research_dir):
@@ -490,8 +573,8 @@ def load_nodes(errors, research_dir=RESEARCH_DIR, relroot=REPO):
         if not fn.endswith(".md") or fn in NON_NODE_FILES:
             continue
         path = os.path.join(research_dir, fn)
-        with open(path, encoding="utf-8") as f:
-            load_node_text(f.read(), path, nodes, errors, relroot)
+        text, _, _ = _read_source(path)
+        load_node_text(text, path, nodes, errors, relroot)
     return nodes
 
 
@@ -1195,92 +1278,986 @@ class Graph:
         return out
 
 
-def research_manifest(research_dir=RESEARCH_DIR):
-    """Cheap exact-enough source identity for cache invalidation."""
-    try:
-        entries = []
-        with os.scandir(research_dir) as scan:
-            for entry in scan:
-                if (not entry.name.endswith(".md")
-                        or entry.name in NON_NODE_FILES or not entry.is_file()):
-                    continue
-                st = entry.stat()
-                entries.append([entry.name, st.st_mtime_ns, st.st_size, st.st_ino])
-        return sorted(entries)
-    except OSError:
-        return None
+# ---------------------------------------------------------------------------
+# The compile cache. Every command needs the whole graph, and few commands
+# follow an edit to more than a file or two. So:
+#
+#   nodes.idx     replaced atomically: names, kinds, titles, signatures, lint
+#                 findings and the solved state — what every command reads,
+#                 laid out in flat sections so a hit parses no JSON per node.
+#   nodes-*.dat   append-only log of each parsed file's frontmatter (JSON) and
+#                 body, read on demand. Records never change in place, so a
+#                 process holding an older index still reads the version that
+#                 index was made from.
+#   nodes.scan    the directory listing behind the index, as raw bytes:
+#                 comparing it whole is the cheapest way to see that nothing
+#                 changed.
+#
+# <shared>/graph/ holds an index and log of the same form with only blobs git
+# vouches for, so a fresh clone starts from another clone's parses.
+#
+# Nothing here may change an answer. Whatever goes wrong — no cache, a corrupt
+# or foreign one, a full disk, a read-only directory — ends in a plain compile.
+# ---------------------------------------------------------------------------
+
+SEED_MIN = 200          # files to parse before asking git and <shared>/graph
+BULK_STAT_MIN = 3000    # files before one bulk stat pays for loading ctypes
+LOCK_PATIENCE = 15.0    # seconds without a sign of life from a refresher
+# Per-file integer columns. m* and b* locate frontmatter and body in a log.
+_INTS = (("mtime", "q"), ("size", "Q"), ("ino", "Q"),
+         ("moff", "Q"), ("boff", "Q"), ("mlen", "I"), ("blen", "I"),
+         ("mcrc", "I"), ("bcrc", "I"), ("log", "B"))
+_NO_LOG = 255
+_KINDS = {"c": "claim", "r": "route"}      # "-": the file yields no node
+_dumps = json.JSONEncoder(separators=(",", ":")).encode
 
 
-def read_graph_cache(research_dir=RESEARCH_DIR, repo=REPO):
-    if (os.path.abspath(research_dir) != os.path.abspath(RESEARCH_DIR)
-            or os.path.abspath(repo) != os.path.abspath(REPO)):
-        return None
-    path = os.path.join(CACHE_DIR, "nodes.sqlite3")
-    db = None
+def _cache_key():
+    """Derived state is only as good as the code that derived it, and the
+    file's checksum catches an edit that did not bump the version."""
     try:
-        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        metadata = dict(db.execute("SELECT key, value FROM cache_meta"))
-        cached_manifest = json.loads(metadata.get("sources", "null"))
-        if (int(metadata.get("format", 0)) != CACHE_FORMAT
-                or metadata.get("cairn") != __version__
-                or cached_manifest != research_manifest(research_dir)):
-            return None
-        nodes = {}
-        for nid, kind, relpath, meta_json, body in db.execute(
-                "SELECT id, kind, relpath, meta, body FROM nodes"):
-            meta = json.loads(meta_json)
-            if kind not in KINDS or not isinstance(meta, dict):
+        with open(__file__, "rb") as f:
+            own = zlib.crc32(f.read())
+    except (OSError, NameError):
+        own = 0
+    return [CACHE_FORMAT, __version__, own, sys.byteorder]
+
+
+def _digest(*parts):
+    from hashlib import blake2b
+    h = blake2b(digest_size=16)
+    for part in parts:
+        h.update(part)
+    return h.hexdigest()
+
+
+class _Irregular(Exception):
+    """research/ holds a .md that is not a readable regular file."""
+
+
+class _Scan:
+    """What research/ holds right now. `raw` identifies the listing byte for
+    byte; rows(), sorted (name, mtime_ns, size, ino), is worked out only
+    when `raw` is not already known."""
+
+    def __init__(self, directory, bulk=True):
+        self.began = time.time_ns()
+        self._rows, self.directory = None, directory
+        if (bulk and sys.platform == "darwin"
+                and os.stat(directory).st_nlink >= BULK_STAT_MIN):
+            self.raw = _bulk_stat(directory)
+            if self.raw is not None:
+                return
+        rows = []
+        fd = os.open(directory, os.O_RDONLY)   # relative stats: shorter walks
+        try:
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if not name.endswith(".md") or name in NON_NODE_FILES:
+                        continue
+                    if not entry.is_file():
+                        raise _Irregular(name)
+                    rows.append(_signature(name, entry.stat()))
+        finally:
+            os.close(fd)
+        self.raw = b"stat" + _pack_rows(rows)
+        rows.sort()
+        self._rows = rows
+
+    def rows(self):
+        if self._rows is None:
+            self._rows = _unpack_bulk(self.raw)
+            if self._rows is None:       # links, or an odd filesystem
+                self.__init__(self.directory, bulk=False)
+        return self._rows
+
+
+def _pack_rows(rows):
+    names, mtimes, sizes, inos = zip(*rows) if rows else ((), (), (), ())
+    return b"".join((os.fsencode("\0".join(names)), b"\0",
+                     array("q", mtimes), array("Q", sizes), array("Q", inos)))
+
+
+_BULK_BUFFER = 1 << 20
+_BULK_WANT = 0x80000000 | 0x1 | 0x8 | 0x400 | 0x02000000
+#            returned set | name | type | mtime | file id
+
+
+def _bulk_stat(directory):
+    """macOS: names and stats of a whole directory in a handful of system
+    calls, for a third of the CPU of one stat per file — which is otherwise
+    most of what a command costs. None when unavailable."""
+    raw = bytearray(b"bulk")
+    try:
+        import ctypes
+        call = ctypes.CDLL(None, use_errno=True).getattrlistbulk
+        want = struct.pack("=HHIIIII", 5, 0, _BULK_WANT, 0, 0, 0x200, 0)
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            buf = ctypes.create_string_buffer(_BULK_BUFFER)
+            while True:
+                got = call(fd, want, buf, ctypes.c_size_t(_BULK_BUFFER),
+                           ctypes.c_uint64(0))
+                if got < 0:
+                    return None
+                if got == 0:
+                    break
+                raw += buf
+                # what follows the last record must not depend on history
+                ctypes.memset(buf, 0, _BULK_BUFFER)
+        finally:
+            os.close(fd)
+    except (ImportError, OSError, AttributeError, ValueError):
+        return None
+    for name in NON_NODE_FILES:          # generated by us: not a source
+        at = raw.find(b"\0" + name.encode() + b"\0")
+        # a file's record is 68 fixed bytes and the name: blank the last 32
+        # of those, its time, id and size
+        if at >= 71 and raw[at - 43:at - 39] == struct.pack("=i", 44):
+            raw[at - 31:at + 1] = bytes(32)
+    return raw
+
+
+def _unpack_bulk(raw):
+    unpack = struct.Struct("=II16xiIIqqQQ").unpack_from
+    names, stats, skip = [], [], {name.encode() for name in NON_NODE_FILES}
+    for start in range(4, len(raw), _BULK_BUFFER):
+        at, stop = start, start + _BULK_BUFFER - 68
+        while at <= stop:
+            length, found, where, size, kind, sec, nsec, ino, data = unpack(raw, at)
+            if not length:
+                break
+            if found != _BULK_WANT:
                 return None
-            nodes[nid] = Node(meta, body, os.path.join(repo, relpath), kind, repo)
-        cached_errors = [tuple(row) for row in db.execute(
-            "SELECT severity, rule, message FROM errors")]
-    except (OSError, sqlite3.Error, ValueError):
+            name = bytes(raw[at + 24 + where:at + 23 + where + size])
+            at += length
+            if name[-3:] == b".md" and name not in skip:
+                if kind != 1:
+                    return None
+                names.append(name)
+                stats.append((sec * 1_000_000_000 + nsec, data, ino))
+    names = os.fsdecode(b"\0".join(names)).split("\0") if names else []
+    return sorted((name, *stat) for name, stat in zip(names, stats))
+
+
+class _Log:
+    """An open nodes-*.dat. It stays open as long as the index that names it,
+    so its records outlive the file being replaced."""
+
+    def __init__(self, path, end=0):
+        self.fd, self.path = -1, path
+        self.fd = os.open(path, os.O_RDONLY)
+        if os.fstat(self.fd).st_size < end:
+            raise ValueError("truncated log")
+
+    def __del__(self):
+        if self.fd >= 0:
+            os.close(self.fd)
+
+
+class _Index:
+    """A parsed research/ directory, read from an index file or assembled by a
+    refresh. Rows are in filename order, the order the compiler sees."""
+
+    def __init__(self, path=None):
+        self.logs, self.live, self.reads, self.file_id = [], {}, 0, None
+        self.lint, self.solve, self.watch, self.derived = [], [], None, False
+        self.scan = None     # the listing this is a picture of, if exact
+        self.fresh = {}      # row -> (frontmatter, body) not in any log yet
+        self.committed = {}  # the same, for files that are exactly git blobs
+        if path is None:
+            return
+        self.directory = os.path.dirname(path)
+        with open(path, "rb") as f:
+            self.file_id = os.fstat(f.fileno()).st_ino
+            data = f.read()
+        cut = data.index(b"\n") + 1
+        head = json.loads(data[:cut])
+        if head["key"] != _cache_key():
+            raise ValueError("written by different code")
+        view = memoryview(data)
+        if zlib.crc32(view[cut:]) != head["crc"]:
+            raise ValueError("corrupt index")
+        self.parts = {}
+        for name, size in head["parts"]:
+            self.parts[name] = view[cut:cut + size]
+            cut += size
+        self.manifest, self.content = head["manifest"], head["content"]
+        self.derived = head["derived"]
+        self.kinds = str(self.parts["kinds"], "ascii")
+        self.names = (os.fsdecode(bytes(self.parts["names"])).split("\0")
+                      if self.kinds else [])
+        self.titles = (str(self.parts["titles"], "utf-8").split("\n")
+                       if self.kinds else [])
+        info = json.loads(bytes(self.parts["info"]))
+        for row, title in info["odd"]:
+            self.titles[row] = title
+        self.errors = {row: _tuples(errs) for row, errs in info["errors"]}
+        self.lint, self.solve = _tuples(info["lint"]), _tuples(info["solve"])
+        self.watch = info["watch"]
+        # Opened now rather than when first read: from here on nothing another
+        # process does can take these records away.
+        self.logs = [_Log(os.path.join(self.directory, name), end)
+                     for name, end in head["logs"]]
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def assemble(self, rows, records):
+        """Fill the table from sorted scan rows and one record per row:
+        (moff, boff, mlen, blen, mcrc, bcrc, log, digest, kind, title,
+        errors, sha)."""
+        self.names = [row[0] for row in rows]
+        columns = list(zip(*records)) if records else [()] * 12
+        stats = list(zip(*rows))[1:] if rows else [(), (), ()]
+        for (name, code), column in zip(_INTS, stats + columns[:7]):
+            setattr(self, "_" + name, array(code, column))
+        self.kinds, self.titles = "".join(columns[8]), list(columns[9])
+        self.errors = {i: errs for i, errs in enumerate(columns[10]) if errs}
+        odd = [(i, t) for i, t in enumerate(self.titles)
+               if type(t) is not str or "\n" in t]
+        flat = self.titles
+        if odd:
+            flat, bad = list(flat), {i for i, _ in odd}
+            flat = ["" if i in bad else t for i, t in enumerate(flat)]
+        self.odd = odd
+        self.parts = {
+            "names": os.fsencode("\0".join(self.names)),
+            "kinds": self.kinds.encode(), "digests": b"".join(columns[7]),
+            "titles": "\n".join(flat).encode("utf-8"),
+            "shas": "\n".join(columns[11]).encode(), "state": b""}
+        self.manifest = _digest(_pack_rows(rows))
+        # What lint and the solver see: everything but bodies, signatures and
+        # the working tree's artifacts.
+        self.content = _digest(
+            _dumps(_cache_key()).encode(), self.parts["names"], b"\0",
+            self.parts["kinds"], self.parts["digests"],
+            _dumps(sorted(self.errors.items())).encode())
+
+    def ints(self, name):
+        got = self.__dict__.get("_" + name)
+        if got is None:
+            got = array(dict(_INTS)[name])
+            got.frombytes(self.parts[name])
+            setattr(self, "_" + name, got)
+        return got
+
+    def signatures(self):
+        return list(zip(self.names, self.ints("mtime"), self.ints("size"),
+                        self.ints("ino")))
+
+    def shas(self):
+        return str(self.parts["shas"], "ascii").split("\n")
+
+    def records(self):
+        digests, n = bytes(self.parts["digests"]), len(self.names)
+        errors = self.errors
+        return list(zip(*(self.ints(name) for name, _ in _INTS[3:]),
+                        [digests[i:i + 16] for i in range(0, 16 * n, 16)],
+                        self.kinds, self.titles,
+                        [errors.get(i, []) for i in range(n)], self.shas()))
+
+    def matches(self, scan):
+        """Is this index a picture of exactly what `scan` found?"""
+        known = os.path.join(self.directory, "nodes.scan")
+        want = self.manifest.encode() + scan.raw
+        try:
+            if os.path.getsize(known) == len(want):
+                with open(known, "rb") as f:
+                    if f.read() == want:
+                        return True
+        except OSError:
+            pass
+        rows = scan.rows()
+        if (len(rows) != len(self.names)
+                or _digest(_pack_rows(rows)) != self.manifest):
+            return False
+        self.remember(scan)       # same files, new listing
+        return True
+
+    def remember(self, scan):
+        try:
+            _replace_file(os.path.join(self.directory, "nodes.scan"),
+                          self.manifest.encode() + scan.raw)
+        except OSError:
+            pass
+
+    # -- nodes ------------------------------------------------------------
+
+    def nodes(self, research_dir, repo, parsed=None):
+        """{id: Node} in filename order; `parsed` {row: Node} is just read."""
+        self.research_dir, self.repo = research_dir, repo
+        nodes, new, parsed = {}, Node.__new__, parsed or {}
+        for row, (name, kind, title) in enumerate(
+                zip(self.names, self.kinds, self.titles)):
+            if kind == "-":
+                continue
+            node = parsed.get(row)
+            if node is None:
+                node = new(Node)
+                node._src, node._row = self, row
+                node.id, node.kind, node.title = name[:-3], _KINDS[kind], title
+            nodes[name[:-3]] = node
+        self.live = nodes
+        return nodes
+
+    def load_errors(self):
+        return [e for row in sorted(self.errors) for e in self.errors[row]]
+
+    def fetch(self, node, name):
+        """The value of an attribute `node` does not have yet."""
+        if name == "path":
+            return os.path.join(self.research_dir, node.id + ".md")
+        if name == "relpath":
+            return _relpath(node.path, self.repo)
+        if name == "sig":           # whoever wants one wants them all
+            sigs = self.signatures()
+            for other in self.live.values():
+                if other._src is self and "sig" not in other.__dict__:
+                    other.sig = sigs[other._row]
+            return sigs[node._row]
+        # likewise, once a command has asked for this many frontmatters
+        self.reads += name == "meta"
+        self.load(self.live.values() if self.reads == 64 else [node], name)
+        if name not in node.__dict__:      # a copy, not one of `live`
+            self.load([node], name)
+        return node.__dict__[name]
+
+    def load(self, nodes, name):
+        """Read `name`, meta or body, for every node of ours lacking it."""
+        waiting = {n._row: n for n in nodes
+                   if n._src is self and name not in n.__dict__}
+        for row, data in self.read(waiting, name[0]):
+            node = waiting[row]
+            if data is None:
+                self.reread(node)
+            elif name == "meta":
+                node.meta = json.loads(data)
+            else:
+                node.body = data.decode("utf-8")
+
+    def read(self, rows, column):
+        """(row, bytes) of many records with few reads; None if damaged."""
+        offs, lens, crcs = (self.ints(column + c) for c in ("off", "len", "crc"))
+        logs, by_log = self.ints("log"), {}
+        for row in rows:
+            by_log.setdefault(logs[row], []).append(row)
+        for log, group in by_log.items():
+            group.sort(key=offs.__getitem__)
+            at = 0
+            while at < len(group):
+                # one read across neighbours, small gaps included
+                start, last = offs[group[at]], at
+                stop = start
+                while (last < len(group)
+                       and offs[group[last]] - stop <= 1 << 16
+                       and (last == at or offs[group[last]] + lens[group[last]]
+                            - start <= 1 << 26)):
+                    stop = max(stop, offs[group[last]] + lens[group[last]])
+                    last += 1
+                data = os.pread(self.logs[log].fd, stop - start, start)
+                for row in group[at:last]:
+                    piece = data[offs[row] - start:offs[row] - start + lens[row]]
+                    yield row, (piece if zlib.crc32(piece) == crcs[row]
+                                else None)
+                at = last
+
+    def reread(self, node):
+        """Its log is damaged. Go back to the file, if that is still the
+        version that was parsed, and make sure nobody meets this log again."""
+        log = self.logs[self.ints("log")[node._row]].path
+        for directory in {os.path.dirname(log), CACHE_DIR}:
+            try:
+                os.unlink(os.path.join(directory, "nodes.idx"))
+            except OSError:
+                pass
+        found = {}
+        try:
+            text, _, st = _read_source(node.path)
+            if st and _signature(node.id + ".md", st) == node.sig:
+                load_node_text(text, node.path, found, [], self.repo)
+        except (OSError, ValueError):
+            pass
+        if node.id not in found:
+            raise SystemExit(f"{node.relpath}: changed while this command was "
+                             "reading it — run the command again")
+        for name in ("meta", "body"):
+            node.__dict__.setdefault(name, getattr(found[node.id], name))
+
+    # -- writing ----------------------------------------------------------
+
+    def derive(self, graph, base):
+        """Keep what lint and the solver concluded."""
+        self.derived = True
+        if base is not None and base.parts["state"]:
+            self.parts["state"] = base.parts["state"]
+        elif hasattr(graph, "export_state"):
+            self.parts["state"] = _dumps(graph.export_state()).encode()
+
+    def save(self, directory, spare_age):
+        """Log what is fresh, then point a new index at it. Safe against any
+        number of processes doing the same: appends land whole, records are
+        checksummed, and the index changes hands in one rename."""
+        self.directory = directory
+        logs, sizes = self.ints("log"), (self.ints("mlen"), self.ints("blen"))
+        mine = next((i for i, log in enumerate(self.logs)
+                     if os.path.dirname(log.path) == directory), None)
+        fresh, retired = dict(self.fresh), None
+        if mine is not None:
+            rows = [row for row, log in enumerate(logs) if log == mine]
+            live = sum(sizes[0][row] + sizes[1][row] for row in rows)
+            if os.fstat(self.logs[mine].fd).st_size > 2 * live + (16 << 20):
+                metas = dict(self.read(rows, "m"))      # mostly dead: rewrite
+                bodies = dict(self.read(rows, "b"))
+                if None in metas.values() or None in bodies.values():
+                    os.unlink(os.path.join(directory, "nodes.idx"))
+                    raise ValueError("damaged log")
+                fresh.update((row, (metas[row], bodies[row])) for row in rows)
+                retired, mine = self.logs[mine].path, None
+        if fresh:
+            if mine is None:
+                path = os.path.join(
+                    directory, f"nodes-{os.getpid():x}-{time.time_ns():x}.dat")
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            else:
+                path = self.logs[mine].path
+                flags = os.O_WRONLY | os.O_APPEND
+            # frontmatter first: it is what gets read in bulk
+            blob = b"".join([m for m, _ in fresh.values()]
+                            + [b for _, b in fresh.values()])
+            fd = os.open(path, flags, 0o666)
+            try:
+                left = memoryview(blob)
+                while left:
+                    left = left[os.write(fd, left):]
+                at = os.lseek(fd, 0, os.SEEK_CUR) - len(blob)
+            finally:
+                os.close(fd)
+            if mine is None:
+                mine = len(self.logs)
+                self.logs.append(_Log(path))
+            for which, column in enumerate("mb"):
+                offs, lens, crcs = (self.ints(column + c)
+                                    for c in ("off", "len", "crc"))
+                for row, pair in fresh.items():
+                    offs[row], lens[row] = at, len(pair[which])
+                    crcs[row] = zlib.crc32(pair[which])
+                    at += len(pair[which])
+            for row in fresh:
+                logs[row] = mine
+            self.fresh = {}
+        used = sorted(set(logs) - {_NO_LOG})
+        renumber = bytearray(range(256))
+        for i, log in enumerate(used):
+            renumber[log] = i
+        parts = dict(self.parts)
+        parts.update((name, self.ints(name).tobytes()) for name, _ in _INTS)
+        parts["log"] = parts["log"].translate(renumber)
+        parts["info"] = _dumps({
+            "odd": self.odd if "info" not in parts
+                   else json.loads(bytes(parts["info"]))["odd"],
+            "errors": sorted(self.errors.items()), "lint": self.lint,
+            "solve": self.solve, "watch": self.watch}).encode()
+        crc = 0
+        for part in parts.values():
+            crc = zlib.crc32(part, crc)
+        head = {"key": _cache_key(), "manifest": self.manifest,
+                "content": self.content, "derived": self.derived, "crc": crc,
+                "parts": [(name, len(part)) for name, part in parts.items()],
+                "logs": [(os.path.basename(self.logs[i].path)
+                          if os.path.dirname(self.logs[i].path) == directory
+                          else self.logs[i].path,
+                          os.fstat(self.logs[i].fd).st_size) for i in used]}
+        _replace_file(os.path.join(directory, "nodes.idx"),
+                      b"".join([_dumps(head).encode(), b"\n", *parts.values()]))
+        keep = {os.path.basename(self.logs[i].path) for i in used}
+        _sweep(directory, keep, spare_age, retired)
+
+
+def _tuples(rows):
+    return [tuple(row) for row in rows]
+
+
+def _open_index(directory):
+    path = os.path.join(directory, "nodes.idx")
+    for _ in range(3):
+        try:
+            return _Index(path)
+        except FileNotFoundError:    # no index, or it moved on to a new log
+            if not os.path.exists(path):
+                return None
+        except Exception:            # unreadable, corrupt, another version
+            return None
+    return None
+
+
+def _sweep(directory, keep, spare_age, retired=None):
+    """Remove what killed processes and older versions left behind."""
+    now = time.time()
+    for name in os.listdir(directory):
+        path = os.path.join(directory, name)
+        litter = (name.endswith(".tmp") or name == "nodes.sqlite3"
+                  or name.startswith("nodes-") and name.endswith(".dat")
+                  and name not in keep)
+        try:
+            if litter and (path == retired and spare_age < 3600
+                           or now - os.path.getmtime(path) > spare_age):
+                os.unlink(path)
+        except OSError:
+            pass
+
+
+class _RefreshLock:
+    """Keeps a crowd that finds the cache stale from all doing the same work.
+    Only a courtesy: every write is safe without it, the kernel drops it when
+    its holder dies, and nobody waits for one that shows no sign of life."""
+
+    def __init__(self, directory, above=None):
+        self.fd, self.held, self.busy, self.above = -1, False, False, above
+        self.directory = directory
+        try:
+            os.makedirs(directory, exist_ok=True)
+            self.fd = os.open(os.path.join(directory, "refresh.lock"),
+                              os.O_RDWR | os.O_CREAT, 0o666)
+        except OSError:              # read-only: refresh without telling
+            pass
+
+    def take(self):
+        """False when somebody else is refreshing right now."""
+        self.busy = False
+        if self.fd >= 0:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.held = True
+                self.beat()
+            except BlockingIOError:
+                self.busy = True
+            except OSError:          # a filesystem without locks
+                pass
+        return not self.busy
+
+    def wait(self):
+        """Until the holder is done, or seems to be hung or stopped."""
+        started = time.monotonic()
+        while True:
+            time.sleep(0.02)
+            self.beat()
+            try:       # shared: a released crowd must not queue for it again
+                fcntl.flock(self.fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+                return
+            except OSError:
+                pass
+            quiet = time.time() - os.fstat(self.fd).st_mtime
+            if (time.monotonic() - started > 1
+                    and not -1 < quiet < LOCK_PATIENCE):
+                self.busy = False
+                return
+
+    def beat(self):
+        if self.held:
+            try:
+                os.utime(self.fd)
+            except OSError:
+                pass
+        if self.above:
+            self.above.beat()
+
+    def release(self):
+        if self.fd >= 0:
+            os.close(self.fd)
+        self.fd, self.held = -1, False
+
+    __del__ = release
+
+
+def _shared_graph_dir():
+    """Where clones of this project leave parses for each other, or None when
+    this copy has nobody to share with. One directory per version of this
+    file, or two versions in use would keep replacing each other's."""
+    try:
+        shared = shared_dir()
+    except OSError:                  # no git to ask
         return None
-    finally:
-        if db is not None:
-            db.close()
-    graph = Graph(nodes, [], repo)
-    graph.errors[:] = cached_errors
-    graph.compile_errors = list(cached_errors)
-    graph.source_manifest = cached_manifest
-    graph.cache_hit = True
+    return None if shared == STATE_DIR else os.path.join(
+        shared, "graph", f"{zlib.crc32(_dumps(_cache_key()).encode()):08x}")
+
+
+def _git_blobs():
+    """{filename: blob sha} from git's index, for plainly tracked files: not
+    assume-unchanged or sparse, and with no attribute that makes the file on
+    disk something other than its blob. {} without git."""
+    where = os.path.relpath(RESEARCH_DIR, REPO)
+    try:
+        r = subprocess.run(
+            ["git", "-C", REPO, "ls-files", "-s", "-v", "-z", "--",
+             f":(attr:!filter !ident !working-tree-encoding){where}"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        return {}
+    out = {}
+    if r.returncode == 0:
+        for entry in os.fsdecode(r.stdout).split("\0"):
+            head, _, path = entry.partition("\t")
+            head, name = head.split(" "), path[len(where) + 1:]
+            if (len(head) == 4 and head[0] == "H" and head[3] == "0"
+                    and head[1] in ("100644", "100755") and "/" not in name):
+                out[name] = head[2]
+    return out
+
+
+def _git_modified():
+    """Tracked filenames whose content is not the index's, or None. The
+    settings that let git answer without looking are switched off."""
+    where = os.path.relpath(RESEARCH_DIR, REPO)
+    r = subprocess.run(
+        ["git", "-C", REPO, "-c", "core.fsmonitor=false",
+         "-c", "core.checkStat=default", "ls-files", "-m", "-z", "--", where],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if r.returncode != 0:
+        return None
+    return {p[len(where) + 1:] for p in os.fsdecode(r.stdout).split("\0")}
+
+
+def _is_blob(raw, sha):
+    import hashlib
+    h = hashlib.sha1 if len(sha) == 40 else hashlib.sha256
+    return h(b"blob %d\0" % len(raw) + raw).hexdigest() == sha
+
+
+def _seed(scan, todo, blobs, lock):
+    """(shared index, {row: its row there}, lock) for files that are, right
+    now, blobs some clone has parsed already. With much left to parse, the
+    lock is the one under which to do it and publish the result."""
+    directory = _shared_graph_dir()
+    if directory is None:
+        return None, {}, None
+    rows, building = scan.rows(), None
+    for attempt in range(2):
+        shared, seeds = _open_index(directory), {}
+        known = {pair: i for i, pair in enumerate(
+            zip(shared.names, shared.shas()))} if shared else {}
+        for row in todo if known else ():
+            name, mtime, size, _ = rows[row]
+            at = known.get((name, blobs.get(name)))
+            if (at is not None and shared.ints("size")[at] == size
+                    and _settled(mtime, scan.began)):
+                seeds[row] = at
+        if len(todo) - len(seeds) < SEED_MIN:
+            break
+        # A fleet of clones starting together should parse the project once
+        # between them, not once each.
+        building = building or _RefreshLock(directory, above=lock)
+        if building.take() or attempt:
+            break
+        building.wait()
+    if seeds:
+        # git has to vouch for the very version that was scanned: the
+        # signature must be the same before it looked and after.
+        modified = _git_modified()
+        after = {row[0]: row for row in _Scan(scan.directory).rows()}
+        seeds = {} if modified is None else {
+            row: at for row, at in seeds.items()
+            if rows[row][0] not in modified
+            and after.get(rows[row][0]) == rows[row]}
+    return shared, seeds, building
+
+
+def _publish(index, shared, building):
+    """Leave this clone's parses of committed files for the next clone."""
+    records, sizes = index.records(), index.ints("size")
+    mine = [i for i, r in enumerate(records) if r[-1]]
+    if not mine:                           # no git, or too small to bother
+        return
+    whole = len(mine) == len(records)      # nothing here but committed files
+    added = sum(1 for i in mine if i in index.committed)
+    if added < SEED_MIN and not (whole and (
+            shared is None or shared.content != index.content)):
+        return
+    if building is None:
+        building = _RefreshLock(_shared_graph_dir())
+        if not building.take():
+            return
+    rows, recs, fresh = [], [], {}
+    logs = shared.logs if shared else []
+    where = {id(log): i for i, log in enumerate(logs)}
+    for i in mine:
+        r = records[i]
+        if i in index.committed:
+            fresh[len(rows)] = index.committed[i]
+            r = r[:6] + (_NO_LOG,) + r[7:]
+        else:
+            r = r[:6] + ((where[id(index.logs[r[6]])] if r[6] != _NO_LOG
+                          else _NO_LOG),) + r[7:]
+        rows.append((index.names[i], 0, sizes[i], 0))
+        recs.append(r)
+    if shared and len(shared.names) < 2 * len(rows):
+        # other branches' versions, until they outnumber ours
+        have = {(row[0], r[-1]) for row, r in zip(rows, recs)}
+        for name, size, r in zip(shared.names, shared.ints("size"),
+                                 shared.records()):
+            if (name, r[-1]) not in have:
+                rows.append((name, 0, size, 0))
+                recs.append(r)
+    out = _Index()
+    out.logs, out.fresh = list(logs), fresh
+    out.assemble(rows, recs)
+    base = index if whole else shared
+    if base:
+        out.content, out.derived = base.content, base.derived
+        out.solve, out.parts["state"] = base.solve, base.parts["state"]
+    # clones hold the old log by name; give them a day to move on
+    out.save(building.directory, 86400)
+    parent, now = os.path.dirname(building.directory), time.time()
+    for name in os.listdir(parent):      # left by versions nobody runs now
+        other = os.path.join(parent, name)
+        if other != building.directory and now - os.path.getmtime(other) > 7 * 86400:
+            shutil.rmtree(other, ignore_errors=True)
+
+
+def _watch_artifacts(nodes, lint, repo):
+    """What the artifact findings rest on besides the sources: [paths cited
+    but missing, paths cited and there]. None when a finding cannot be traced
+    to its path: then lint always reruns."""
+    reported = {m for _, rule, m in lint
+                if rule == "artifact" and ": malformed artifact entry: " not in m}
+    missing, there, explained = set(), set(), set()
+    for node in nodes.values():
+        for p in node.get_list("artifacts"):
+            if not isinstance(p, str):
+                continue
+            message = (f"{node.relpath}: artifact not found: {p} "
+                       "(want a working-tree path or a <rev>:<path> pin)")
+            if message in reported:
+                missing.add(p)
+                explained.add(message)
+            else:
+                there.add(p)
+    return None if reported - explained else [sorted(missing), sorted(there)]
+
+
+def _artifacts_as_cached(index, repo, edited):
+    """Would lint say the same about artifacts now? That one has appeared is
+    always checked, or its error would outlive it; that one has gone, only
+    when sources changed too — `check` is what looks for that."""
+    if index.watch is None:
+        return False
+
+    def found(paths):
+        absent = [p for p in paths if not os.path.exists(os.path.join(repo, p))]
+        return len(paths) - len(absent) + len(
+            existing_git_objects(repo, [p for p in absent if ":" in p]))
+
+    missing, there = index.watch
+    return not found(missing) and (not edited or found(there) == len(there))
+
+
+def _restore(index, nodes, errors, repo):
+    """The Graph a solve would give, from what `index` recorded of one."""
+    graph = None
+    if index.parts["state"] and hasattr(Graph, "export_state"):
+        try:
+            graph = Graph(nodes, [], repo,
+                          state=json.loads(bytes(index.parts["state"])))
+        except Exception as e:       # not a state this solver understands
+            TELEMETRY_EXTRA["cache_error"] = repr(e)[:200]
+            for node in nodes.values():
+                node.status, node.reachable = None, False
+                node.status_reasons, node.blocked_on = [], []
+    if graph is None:
+        graph = Graph(nodes, [], repo)
+    graph.errors[:] = errors + index.solve
+    return graph
+
+
+def _finish(graph, index, hit, started, **phases):
+    graph.compile_errors = list(graph.errors)
+    # identifies everything graph.json is made from; None when not known
+    graph.source_manifest = index.content if index else None
+    graph.cache_hit = hit
+    TELEMETRY_EXTRA.update({
+        "cache_hit": hit, "nodes": len(graph.nodes),
+        "claims": len(graph.claims), "routes": len(graph.routes),
+        "phases_ms": {name: round(ns / 1_000_000, 2)
+                      for name, ns in phases.items()}})
     return graph, graph.errors
 
 
-def compile_graph(research_dir=RESEARCH_DIR, repo=REPO, use_cache=True):
+def _read_changed(scan, old, repo, lock):
+    """The table for what `scan` found, reading only files that neither `old`
+    nor another clone has parsed in that very version. Returns (index,
+    {row: Node just parsed}, shared index, lock to publish under)."""
+    rows = scan.rows()
+    known = dict(zip(old.signatures(), old.records())) if old else {}
+    found = [known.get(row) for row in rows]
+    todo = [i for i, r in enumerate(found) if r is None]
+    index = _Index()
+    index.logs = list(old.logs) if old else []
+    shared = building = None
+    blobs = _git_blobs() if len(todo) >= SEED_MIN else {}
+    if blobs:
+        shared, seeds, building = _seed(scan, todo, blobs, lock)
+        theirs = shared.records() if seeds else []
+        for i, j in seeds.items():
+            r = theirs[j]
+            found[i] = r if r[6] == _NO_LOG else (
+                r[:6] + (r[6] + len(index.logs),) + r[7:])
+        index.logs += shared.logs if seeds else []
+
+    from hashlib import blake2b
+    kept, records, parsed = [], [], {}
+    for row, record in zip(rows, found):
+        if record is None:
+            name, errs, one = row[0], [], {}
+            path = os.path.join(scan.directory, name)
+            try:
+                text, raw, st = _read_source(path)
+            except FileNotFoundError:         # deleted since the scan
+                continue
+            load_node_text(text, path, one, errs, repo)
+            node, meta, sha = one.get(name[:-3]), b"", blobs.get(name, "")
+            if not (sha and st and _is_blob(raw, sha)):
+                sha = ""
+            # A version that may still change goes in under a signature no
+            # file has, so the next command reads it again.
+            row = _signature(name, st) if st else (name, 0, 0, 0)
+            if node is not None:
+                node.sig = row if st else None
+                meta = _dumps(node.meta).encode()
+                parsed[len(kept)] = node
+                index.fresh[len(kept)] = (meta, node.body.encode("utf-8"))
+                if sha:
+                    index.committed[len(kept)] = index.fresh[len(kept)]
+                if len(parsed) % 256 == 0 and (building or lock):
+                    (building or lock).beat()
+            record = (0, 0, 0, 0, 0, 0, _NO_LOG,
+                      blake2b(meta, digest_size=16).digest(),
+                      node.kind[0] if node else "-",
+                      node.title if node else "", errs, sha)
+        kept.append(row)
+        records.append(record)
+    index.assemble(kept, records)
+    if kept == rows:
+        index.scan = scan
+    return index, parsed, shared, building
+
+
+def _compile_cached(research_dir, repo, use_cache, started):
+    """compile_graph for this checkout's own research/, reusing what it can.
+    Raises whatever goes wrong; the caller then compiles from scratch."""
+    clock, lock = time.perf_counter_ns, None
+    for attempt in range(3):
+        old, scan = _open_index(CACHE_DIR), _Scan(research_dir)
+        same = old is not None and old.matches(scan)
+        if same and use_cache and _artifacts_as_cached(old, repo, False):
+            graph = _restore(old, old.nodes(research_dir, repo),
+                             old.load_errors() + old.lint, repo)
+            return _finish(graph, old, True, started, cache=clock() - started)
+        if same or attempt == 2:
+            break
+        lock = lock or _RefreshLock(CACHE_DIR)
+        if lock.take():
+            try:
+                current = os.stat(os.path.join(CACHE_DIR, "nodes.idx")).st_ino
+            except OSError:
+                current = None
+            if current == (old.file_id if old else None):
+                break
+        else:                # someone is on it: their result is ours too
+            lock.wait()
+            if not lock.busy:
+                break
+
+    index, parsed, shared, building = (
+        (old, {}, None, None) if same else _read_changed(scan, old, repo, lock))
+    before = (old.lint, old.solve) if same else None
+    nodes = index.nodes(research_dir, repo, parsed)
+    loaded = clock()
+
+    # Lint and the solver read frontmatter and never bodies, so when every
+    # file's frontmatter is what it was, so is all that follows from it.
+    base = old if old and old.derived and old.content == index.content else None
+    errors = index.load_errors()
+    if base and use_cache and _artifacts_as_cached(base, repo, not same):
+        lint, watch = base.lint, base.watch
+    else:
+        if lock:
+            lock.beat()
+        index.load(nodes.values(), "meta")
+        lint = list(errors)
+        lint_nodes(nodes, lint, repo)
+        del lint[:len(errors)]
+        watch = _watch_artifacts(nodes, lint, repo)
+    errors += lint
+    linted = clock()
+    if lock:
+        lock.beat()
+    if not base and shared and shared.derived and shared.content == index.content:
+        base = shared
+    if base and use_cache:
+        solve = base.solve
+        graph = _restore(base, nodes, errors, repo)
+    else:
+        index.load(nodes.values(), "meta")
+        graph = Graph(nodes, list(errors), repo)
+        solve = graph.errors[len(errors):]
+    solved = clock()
+
+    index.lint, index.watch, index.solve = lint, watch, solve
+    # Someone else refreshing right now will leave as good a cache.
+    if not (lock and lock.busy) and before != (lint, solve):
+        try:
+            index.derive(graph, base if use_cache else None)
+            index.save(CACHE_DIR, 600)
+            if index.scan:
+                index.remember(index.scan)
+            if old is None and not (building and building.busy):
+                _publish(index, shared, building)
+        except Exception as e:       # costs speed, nothing else
+            TELEMETRY_EXTRA["cache_error"] = repr(e)[:200]
+    for held in (building, lock):
+        if held:
+            held.release()
+    return _finish(graph, index, False, started, load=loaded - started,
+                   lint=linted - loaded, solve=solved - linted,
+                   total=clock() - started)
+
+
+def compile_graph(research_dir=RESEARCH_DIR, repo=REPO, use_cache=True,
+                  reuse_parses=True):
+    """(graph, errors). `use_cache=False` lints and solves afresh but still
+    reuses the parses of unchanged files; `reuse_parses=False` as well reads
+    and writes no cache at all."""
+    import gc
     started = time.perf_counter_ns()
-    if use_cache:
-        cached = read_graph_cache(research_dir, repo)
-        if cached is not None:
-            graph, _ = cached
-            TELEMETRY_EXTRA.update({
-                "cache_hit": True, "nodes": len(graph.nodes),
-                "claims": len(graph.claims), "routes": len(graph.routes),
-                "phases_ms": {"cache": round(
-                    (time.perf_counter_ns() - started) / 1_000_000, 2)}})
-            return cached
-    load_started = time.perf_counter_ns()
-    before = research_manifest(research_dir)
-    errors = []
-    nodes = load_nodes(errors, research_dir, repo)
-    load_ms = (time.perf_counter_ns() - load_started) / 1_000_000
-    lint_started = time.perf_counter_ns()
-    lint_nodes(nodes, errors, repo)
-    lint_ms = (time.perf_counter_ns() - lint_started) / 1_000_000
-    solve_started = time.perf_counter_ns()
-    graph = Graph(nodes, errors, repo)
-    solve_ms = (time.perf_counter_ns() - solve_started) / 1_000_000
-    graph.compile_errors = list(errors)
-    after = research_manifest(research_dir)
-    graph.source_manifest = before if before == after else None
-    graph.cache_hit = False
-    TELEMETRY_EXTRA.update({
-        "cache_hit": False, "nodes": len(graph.nodes),
-        "claims": len(graph.claims), "routes": len(graph.routes),
-        "phases_ms": {"load": round(load_ms, 2), "lint": round(lint_ms, 2),
-                      "solve": round(solve_ms, 2), "total": round(
-                          (time.perf_counter_ns() - started) / 1_000_000, 2)}})
-    return graph, errors
+    # Tens of thousands of objects that all survive: collecting while they are
+    # made only walks them again and again.
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        if (reuse_parses
+                and os.path.abspath(research_dir) == os.path.abspath(RESEARCH_DIR)
+                and os.path.abspath(repo) == os.path.abspath(REPO)):
+            try:
+                return _compile_cached(research_dir, repo, use_cache, started)
+            except (_Irregular, FileNotFoundError):
+                pass                 # for load_nodes to accept or complain
+            except Exception as e:
+                TELEMETRY_EXTRA["cache_error"] = repr(e)[:200]
+        errors = []
+        nodes = load_nodes(errors, research_dir, repo)
+        loaded = time.perf_counter_ns()
+        lint_nodes(nodes, errors, repo)
+        linted = time.perf_counter_ns()
+        graph = Graph(nodes, errors, repo)
+        solved = time.perf_counter_ns()
+        return _finish(graph, None, False, started, load=loaded - started,
+                       lint=linted - loaded, solve=solved - linted,
+                       total=solved - started)
+    finally:
+        if collecting:
+            gc.enable()
 
 
 LINT_COUNTS = {}  # rule -> times fired this run, for telemetry
@@ -4919,60 +5896,79 @@ def missing_attempts(body):
 # Commands
 # ---------------------------------------------------------------------------
 
-def write_node_cache(graph):
-    """Atomically persist parsed source so query commands avoid reparsing."""
-    path = os.path.join(CACHE_DIR, "nodes.sqlite3")
-    fd, tmp = tempfile.mkstemp(prefix="nodes-", suffix=".sqlite3.tmp",
-                               dir=CACHE_DIR)
-    os.close(fd)
-    db = None
+def _replace_file(path, data, spare=None):
+    """Put `data` at `path` in one step, through a temp file in `spare` (or
+    beside it). A crash leaves the old file and at worst a *.tmp."""
+    directory = spare or os.path.dirname(path)
+    tmp = os.path.join(directory, f"{os.path.basename(path)}-{os.getpid():x}"
+                                  f"-{time.time_ns():x}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
     try:
-        db = sqlite3.connect(tmp)
-        db.executescript("""
-            PRAGMA journal_mode=OFF;
-            PRAGMA synchronous=OFF;
-            CREATE TABLE cache_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-            CREATE TABLE nodes (
-                id TEXT PRIMARY KEY, kind TEXT NOT NULL, relpath TEXT NOT NULL,
-                meta TEXT NOT NULL, body TEXT NOT NULL);
-            CREATE TABLE errors (
-                severity TEXT NOT NULL, rule TEXT NOT NULL, message TEXT NOT NULL);
-        """)
-        db.executemany("INSERT INTO cache_meta VALUES (?, ?)", [
-            ("format", str(CACHE_FORMAT)), ("cairn", __version__),
-            ("sources", json.dumps(graph.source_manifest,
-                                   separators=(",", ":")))])
-        db.executemany("INSERT INTO nodes VALUES (?, ?, ?, ?, ?)", (
-            (nid, node.kind, node.relpath,
-             json.dumps(node.meta, separators=(",", ":")), node.body)
-            for nid, node in graph.nodes.items()))
-        db.executemany("INSERT INTO errors VALUES (?, ?, ?)",
-                       graph.compile_errors)
-        db.commit()
-        db.close()
-        db = None
-        os.replace(tmp, path)
-    finally:
-        if db is not None:
-            db.close()
         try:
-            os.unlink(tmp)
+            left = memoryview(data)
+            while left:
+                left = left[os.write(fd, left):]
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(tmp, os.stat(path).st_mode & 0o7777)
         except FileNotFoundError:
             pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def write_atomic(path, text):
+    """Write a generated file so that no reader sees half of it, and not at
+    all when it already says this. True if it changed."""
+    import errno
+    data = text.encode("utf-8") if isinstance(text, str) else text
+    path = os.path.realpath(path)        # through a link, as open() would
+    try:
+        if os.path.getsize(path) == len(data):
+            with open(path, "rb") as f:
+                if f.read() == data:
+                    return False
+    except OSError:
+        pass
+    # Temp files go to the cache directory, which is swept: one left in
+    # research/ by a killed process would turn up in git status.
+    for spare in (CACHE_DIR, None):
+        try:
+            _replace_file(path, data, spare)
+            return True
+        except OSError as e:             # another filesystem, no directory
+            if e.errno in (errno.ENOSPC, errno.EDQUOT):
+                raise                    # and the old file is still whole
+    with open(path, "wb") as f:          # a directory we may not add to
+        f.write(data)
+    return True
 
 
 def write_outputs(graph):
     os.makedirs(CACHE_DIR, exist_ok=True)
-    cache_path = os.path.join(CACHE_DIR, "graph.json")
-    fd, tmp_path = tempfile.mkstemp(prefix="graph-", suffix=".json.tmp",
-                                    dir=CACHE_DIR, text=True)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(graph.to_json(graph.source_manifest), f,
-                  separators=(",", ":"))
-    os.replace(tmp_path, cache_path)
-    write_node_cache(graph)
-    with open(os.path.join(RESEARCH_DIR, "FRONTIER.md"), "w", encoding="utf-8") as f:
-        f.write(generate_frontier_md(graph, all_locks()))
+    path = os.path.join(CACHE_DIR, "graph.json")
+    # graph.json is a function of its `cache` entry, which comes last: when
+    # the file already ends in ours, making it again would change nothing.
+    tail = (',"cache":' + _dumps({"format": CACHE_FORMAT, "cairn": __version__,
+                                  "sources": graph.source_manifest}) + "}").encode()
+    current = b""
+    if graph.source_manifest:
+        try:
+            with open(path, "rb") as f:
+                f.seek(-len(tail), os.SEEK_END)
+                current = f.read()
+        except OSError:
+            pass
+    if current != tail:
+        write_atomic(path, _dumps(graph.to_json(graph.source_manifest)))
+    write_atomic(os.path.join(RESEARCH_DIR, "FRONTIER.md"),
+                 generate_frontier_md(graph, all_locks()))
 
 
 def cmd_check(args):

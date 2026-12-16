@@ -248,7 +248,7 @@ class FrontierAndLockTests(Project):
                            .read_text(encoding="utf-8"))
         self.assertEqual(cache["cache"]["format"], cairn.CACHE_FORMAT)
         self.assertNotIn("body", cache["nodes"]["side-leaf"])
-        self.assertTrue((self.root / ".cairn" / "cache" / "nodes.sqlite3").is_file())
+        self.assertTrue((self.root / ".cairn" / "cache" / "nodes.idx").is_file())
         r = run_cli(self.root, "status", "--json")
         self.assertTrue(json.loads(r.stdout)["cache_hit"], r.stderr)
         claim(self.root, "fresh-hole", "A newly edited hole")
