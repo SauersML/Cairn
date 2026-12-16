@@ -4305,6 +4305,7 @@ pre.src .ln:target{color:var(--accent);font-weight:700}
 # loaded (it re-runs on the script's load event) and never throws on a bad
 # expression -- a malformed formula in one node must not blank the page.
 KATEX_OPTS_JS = """
+window.CAIRN_MATH_MACROS=window.CAIRN_MATH_MACROS||{};
 window.KATEX_DELIMS=[{left:"$$",right:"$$",display:true},
  {left:"\\\\[",right:"\\\\]",display:true},
  {left:"\\\\(",right:"\\\\)",display:false},
@@ -4320,7 +4321,8 @@ window.cairnTypeset=function(el){
    if(n.getAttribute('data-done'))continue;
    n.setAttribute('data-done','1');
    try{katex.render(n.textContent,n,{displayMode:n.classList.contains('texd'),
-    throwOnError:true,strict:false,trust:false});}
+    throwOnError:true,strict:false,trust:false,
+    macros:Object.assign({},window.CAIRN_MATH_MACROS)});}
    catch(e){n.textContent=n.getAttribute('data-src')||n.textContent;
     n.className='texfail';}
   }
@@ -4329,7 +4331,7 @@ window.cairnTypeset=function(el){
  if(typeof renderMathInElement==='function'){
   try{renderMathInElement(el,{delimiters:window.KATEX_DELIMS,throwOnError:false,
    ignoredTags:["script","noscript","style","textarea","pre","code","option"],
-   errorColor:"#a33a1c"});}catch(e){}
+   errorColor:"#a33a1c",macros:Object.assign({},window.CAIRN_MATH_MACROS)});}catch(e){}
  }
 };
 window.addEventListener('DOMContentLoaded',function(){
@@ -4504,8 +4506,37 @@ KATEX = (
     '<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/'
     'katex.min.js" crossorigin="anonymous"></script>'
     '<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/'
-    'contrib/auto-render.min.js" crossorigin="anonymous"></script>'
-    '<script>' + KATEX_OPTS_JS + '</script>')
+    'contrib/auto-render.min.js" crossorigin="anonymous"></script>')
+# A project may keep these beside its copy of cairn.py: macros for the notation
+# of its own papers (a script that sets window.CAIRN_MATH_MACROS), and a script
+# that explains typeset formulas to readers, with its style. The site carries
+# each file once and every page refers to it: in a graph of tens of thousands
+# of nodes, a copy in each page would outweigh all the rest.
+MATH_EXTRAS = ("math_explainer.css", "math_macros.js", "math_explainer.js")
+_MATH_HEAD = None
+
+
+def math_extras():
+    """Those of MATH_EXTRAS that this project has, as {name: path}."""
+    folder = os.path.dirname(os.path.abspath(__file__))
+    paths = {name: os.path.join(folder, name) for name in MATH_EXTRAS}
+    return {name: path for name, path in paths.items() if os.path.isfile(path)}
+
+
+def math_head():
+    """What a page needs in its head to typeset mathematics."""
+    global _MATH_HEAD
+    if _MATH_HEAD is None:
+        there = math_extras()
+        style, macros, explainer = (
+            "" if name not in there else
+            f'<link rel="stylesheet" href="{name}">' if name.endswith(".css") else
+            f'<script src="{name}"></script>' for name in MATH_EXTRAS)
+        # in this order, and none of them deferred: the macros have to be
+        # there before the first formula, the explainer looks at the results
+        _MATH_HEAD = (style + KATEX + macros + "<script>" + KATEX_OPTS_JS
+                      + "</script>" + explainer)
+    return _MATH_HEAD
 
 
 # ---------------------------------------------------------------------------
@@ -5093,15 +5124,16 @@ def node_link(graph, nid):
 PAGE_START = ("<!doctype html><meta charset='utf-8'>"
               "<meta name='viewport' content='width=device-width,initial-scale=1'>"
               "<title>")
-PAGE_BODY = (f"</title><style>{SITE_CSS}</style>{KATEX}<body>"
-             '<nav class="top"><a href="index.html">graph</a>'
+PAGE_STYLE = f"</title><style>{SITE_CSS}</style>"
+PAGE_BODY = ('<body><nav class="top"><a href="index.html">graph</a>'
              '<a href="nodes.html">all nodes</a>'
              '<a href="index.html#search">search</a></nav>')
 PAGE_END = "</body>"
 
 
 def page(title, body_html):
-    return PAGE_START + html.escape(title) + PAGE_BODY + body_html + PAGE_END
+    return (PAGE_START + html.escape(title) + PAGE_STYLE + math_head() + PAGE_BODY
+            + body_html + PAGE_END)
 
 
 INDEX_TMPL = r"""<!doctype html><meta charset="utf-8">
@@ -6923,7 +6955,8 @@ def _generator_id():
             program = _site_digest(f.read())
     except (OSError, NameError):
         program = __version__
-    return _site_digest(repr((SITE_STATE_FORMAT, sys.version, program)))
+    return _site_digest(repr((SITE_STATE_FORMAT, sys.version, program,
+                              sorted(math_extras()))))
 
 
 def _site_state_path():
@@ -7292,6 +7325,9 @@ def generate_site(graph, locks):
         _write_index(build, graph, locks)
         referenced = write_node_pages(build, graph, locks, web, ref)
         write_file_pages(build, web, ref, referenced)
+        for name, path in math_extras().items():
+            with open(path, encoding="utf-8") as f:
+                _site_publish(os.path.join(SITE_DIR, name), f.read())
         build.sweep()
     finally:
         build.renderer.close()
@@ -7355,7 +7391,7 @@ def _write_index(build, graph, locks):
     ref = sum(1 for c in graph.claims.values() if c.status == "REFUTED")
     stats = (f"{len(graph.claims)} claims · {est} established · {ref} refuted · "
              f"{len(graph.routes)} routes · {len(display_frontier)} frontier holes")
-    idx = (INDEX_TMPL.replace("__KATEX__", KATEX)
+    idx = (INDEX_TMPL.replace("__KATEX__", math_head())
                      .replace("__PALETTE__", PALETTE)
                      .replace("__SANS__", SANS).replace("__MONO__", MONO)
                      .replace("__SEARCH_JS__", SEARCH_JS)

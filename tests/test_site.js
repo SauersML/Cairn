@@ -59,3 +59,21 @@ test('everything includes all claims while respecting failed-route visibility',(
   const s=fixture({mode:'all',dead:false});
   assert.equal(s.claims.size,8006); assert(!s.routes.has('failed')); assert(s.routes.has('unrelated'));
 });
+test('formulas are typeset with the macros of the project, each with its own copy',()=>{
+  const i = source.indexOf('window.CAIRN_MATH_MACROS='), j = source.indexOf('window.KATEX_DELIMS=');
+  const k = source.indexOf('window.cairnTypeset='), l = source.indexOf("window.addEventListener('DOMContentLoaded'", k);
+  assert(i >= 0 && j > i && k > j && l > k);
+  for (const given of [undefined, Object.freeze({'\\Rad':'\\operatorname{Rad}'})]) {
+    const seen = [];
+    // KaTeX writes what \gdef defines into the object it is given
+    const note = macros => { seen.push({...macros}); macros['\\leak'] = 'x'; };
+    const window = {CAIRN_MATH_MACROS:given};
+    const span = text => ({textContent:text, classList:{contains:()=>false},
+      getAttribute:()=>null, setAttribute(){}});
+    vm.runInNewContext(source.slice(i, j) + source.slice(k, l), {window,
+      katex:{render:(tex, node, options)=>note(options.macros)},
+      renderMathInElement:(el, options)=>note(options.macros)});
+    window.cairnTypeset({querySelectorAll:()=>[span('a'), span('b')]});
+    assert.deepEqual(seen, Array(3).fill({...given}));
+  }
+});
