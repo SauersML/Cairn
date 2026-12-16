@@ -1,2 +1,11 @@
 #!/bin/sh
-exec python3 "$(dirname "$0")/../cairn.py" "$@"
+# Imports cairn.py (beside this file, or one directory up) instead of running
+# it: Python keeps the bytecode of a module, but recompiles a script on every
+# start. -S skips site-packages, which a stdlib-only tool never looks at.
+case $0 in */*) d=${0%/*} ;; *) d=. ;; esac
+[ -f "$d/cairn.py" ] || d=$d/..
+exec python3 -S -c '
+import sys
+sys.path[:] = [sys.argv.pop(1)] + [p for p in sys.path if p]
+from cairn import main
+main()' "$d" "$@"

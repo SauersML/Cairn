@@ -115,19 +115,49 @@ after the tool.  Set it to the name of the project the graph is about.
 No third-party dependencies. Python 3.9+.
 """
 
-import argparse
 import fcntl
-import html
+import gc
 import json
 import os
 import re
 import resource
-import shutil
-import sqlite3
-import subprocess
 import sys
-import tempfile
 import time
+from types import SimpleNamespace
+
+
+class _Lazy:
+    """A module imported when something first touches it. The ones below cost
+    5-30 ms each, and a cached query needs almost none of them; with hundreds
+    of agents asking, imports would be most of what the machine does. The
+    first access puts the real module in this file's globals, so nothing after
+    it pays for the detour. Writes go through too, or a test patching
+    `cairn.subprocess.run` would patch only the stand-in."""
+
+    def __init__(self, name):
+        self.__dict__["_name"] = name
+
+    def _load(self):
+        module = globals()[self._name] = __import__(self._name)
+        return module
+
+    def __getattr__(self, attr):
+        return getattr(self._load(), attr)
+
+    def __setattr__(self, attr, value):
+        setattr(self._load(), attr, value)
+
+    def __delattr__(self, attr):
+        delattr(self._load(), attr)
+
+
+argparse = _Lazy("argparse")
+html = _Lazy("html")
+shutil = _Lazy("shutil")
+sqlite3 = _Lazy("sqlite3")
+subprocess = _Lazy("subprocess")
+tempfile = _Lazy("tempfile")
+
 
 def _project_above(start):
     d = os.path.abspath(start)
@@ -160,6 +190,22 @@ SITE_DIR = os.path.join(STATE_DIR, "site")     # per checkout: a build artifact
 _SHARED = None
 
 
+def _publish(path, text):
+    """Write a small state file so that no reader, and no crash, ever sees
+    half of it. The name is unique per writer: many run at once."""
+    tmp = f"{path}.{os.getpid()}.{time.time_ns()}.tmp"
+    try:
+        with open(tmp, "x", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def shared_dir():
     """Where state that is about the PROGRAM lives, rather than about one
     copy of it: leases and the usage log.
@@ -180,11 +226,17 @@ def shared_dir():
         _SHARED = os.path.abspath(env)
         return _SHARED
     stamp = os.path.join(CACHE_DIR, "project-key")   # resolved once per checkout
-    key = ""
     try:
         with open(stamp, encoding="utf-8") as f:
-            key = f.read().strip()
+            key = f.read()
     except OSError:
+        key = ""
+    # "No key" is stamped as a bare newline. An empty file is a write that
+    # never finished: believing it would put this worker's leases in a
+    # directory nobody else looks at.
+    if key:
+        key = key.strip()
+    else:
         r = _git("config", "--get", "remote.origin.url")
         m = re.search(r"([^/:]+)/([^/]+?)(?:\.git)?/?$",
                       r.stdout.strip()) if r.returncode == 0 else None
@@ -196,8 +248,7 @@ def shared_dir():
                 key = r.stdout.split()[-1][:12]
         try:
             os.makedirs(CACHE_DIR, exist_ok=True)
-            with open(stamp, "w", encoding="utf-8") as f:
-                f.write(key)
+            _publish(stamp, key + "\n")
         except OSError:
             pass
     if not key:
@@ -219,7 +270,17 @@ def telemetry_path():
     if path != legacy and not os.path.exists(path) and os.path.exists(legacy):
         try:  # carry this checkout's history into the shared log, once
             os.makedirs(shared_dir(), exist_ok=True)
-            shutil.copyfile(legacy, path)
+            with open(legacy, "rb") as f:
+                history = f.read()
+            if history and not history.endswith(b"\n"):
+                history += b"\n"
+            # O_EXCL elects one carrier, and one append cannot overwrite or
+            # split the lines other workers are adding at the same moment
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL, 0o666)
+            try:
+                os.write(fd, history)
+            finally:
+                os.close(fd)
         except OSError:
             pass
     return path
@@ -1154,50 +1215,105 @@ def parse_ttl(s):
     return int(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
 
 
-def read_lock(nid):
+def _load_lock(nid):
     try:
         with open(_lock_path(nid), encoding="utf-8") as f:
-            lock = json.load(f)
+            return json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
         return None
-    if lock.get("expires_at", 0) <= time.time():
-        try:
-            os.unlink(_lock_path(nid))
-        except FileNotFoundError:
-            pass
-        return None
-    return lock
+
+
+def _expired(lock):
+    return lock.get("expires_at", 0) <= time.time()
+
+
+def _lock_mutex(flags=0):
+    """Held until closed. A lock file may only be removed or replaced under
+    it: the file a process judged expired can be somebody's fresh claim by
+    the time it acts, and deleting that gives one hole two owners."""
+    mtx = open(os.path.join(lock_dir(), ".mutex"), "a")
+    try:
+        fcntl.flock(mtx, fcntl.LOCK_EX | flags)
+    except BaseException:
+        mtx.close()
+        raise
+    return mtx
+
+
+def read_lock(nid):
+    lock = _load_lock(nid)
+    return None if lock is None or _expired(lock) else lock
+
+
+def _sweep_locks(nids):
+    """Tidy up expired files. Never waits: if the mutex is busy or the
+    directory is not ours to write, a later reader will do it."""
+    try:
+        with _lock_mutex(fcntl.LOCK_NB):
+            for nid in nids:
+                lock = _load_lock(nid)
+                if lock is not None and _expired(lock):
+                    os.unlink(_lock_path(nid))
+    except OSError:
+        pass
 
 
 def all_locks():
-    if not os.path.isdir(lock_dir()):
+    try:
+        names = sorted(os.listdir(lock_dir()))
+    except (FileNotFoundError, NotADirectoryError):
         return {}
-    out = {}
-    for fn in sorted(os.listdir(lock_dir())):
+    out, stale = {}, []
+    for fn in names:
         nid = fn[:-5] if fn.endswith(".json") else ""
         if ID_RE.fullmatch(nid) is not None:
-            lock = read_lock(nid)
-            if lock:
+            lock = _load_lock(nid)
+            if lock is None:
+                continue
+            if _expired(lock):
+                stale.append(nid)
+            else:
                 out[nid] = lock
+    if stale:
+        _sweep_locks(stale)
     return out
 
 
 def acquire_lock(nid, ttl_seconds):
     # Claims are identity-free and advisory: one team; TTL handles crashes.
+    existing = read_lock(nid)
+    if existing:     # the losers of a race need not queue for the mutex
+        return None, existing
     os.makedirs(lock_dir(), exist_ok=True)
-    now = time.time()
-    payload = {"node": nid, "acquired_at": now,
-               "ttl_seconds": ttl_seconds, "expires_at": now + ttl_seconds}
-    with open(os.path.join(lock_dir(), ".mutex"), "w") as mtx:
-        fcntl.flock(mtx, fcntl.LOCK_EX)
+    with _lock_mutex():
         existing = read_lock(nid)
         if existing:
             return None, existing
+        now = time.time()    # after the wait, or the wait eats into the ttl
+        payload = {"node": nid, "acquired_at": now,
+                   "ttl_seconds": ttl_seconds, "expires_at": now + ttl_seconds}
+        # One fixed name, safe under the mutex: what a crash leaves here no
+        # reader looks at, and the next claim on this node overwrites it.
         tmp = _lock_path(nid) + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=1)
+            f.write(json.dumps(payload, indent=1))
         os.replace(tmp, _lock_path(nid))
     return payload, None
+
+
+def release_lock(nid):
+    """Drop the active lock; False if there was none to drop."""
+    held = read_lock(nid)
+    if held is None:
+        return False
+    with _lock_mutex():
+        if read_lock(nid) != held:
+            return False     # it ended meanwhile; what is there now is new
+        try:
+            os.unlink(_lock_path(nid))
+        except FileNotFoundError:
+            return False
+    return True
 
 
 def fmt_remaining(lock):
@@ -1481,26 +1597,91 @@ def frontier_view(graph, only_goal=None, with_necessity=True):
     return goals, elsewhere
 
 
+def _locked_node(line):
+    """The node a telemetry line records a successful lock on, else None."""
+    try:
+        e = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(e, dict) or e.get("cmd") != "lock" or e.get("exit") != 0:
+        return None
+    argv, i = e.get("argv", []), 1
+    while i < len(argv):
+        a = argv[i]
+        if a == "--ttl":
+            i += 2
+            continue
+        if isinstance(a, str) and not a.startswith("-"):
+            return a
+        i += 1
+    return None
+
+
+def _count_locks(block, counts):
+    at = block.find(b'"lock"')      # parse only lines that can matter
+    while at >= 0:
+        end = block.find(b"\n", at)
+        end = len(block) if end < 0 else end
+        nid = _locked_node(block[block.rfind(b"\n", 0, at) + 1:end])
+        if nid:
+            counts[nid] = counts.get(nid, 0) + 1
+        at = block.find(b'"lock"', end)
+
+
+ATTEMPTS_MARK = 256    # bytes before the resume point that must still match
+ATTEMPTS_SAVE = 1 << 16
+
+
 def lock_attempts():
     """Successful lock acquisitions per node id, from telemetry. Advisory
     color only — telemetry is uncommitted machine state and must never
-    affect compiled status."""
-    counts = {}
-    for e in read_telemetry():
-        if e.get("cmd") != "lock" or e.get("exit") != 0:
-            continue
-        argv, nid, i = e.get("argv", []), None, 1
-        while i < len(argv):
-            a = argv[i]
-            if a == "--ttl":
-                i += 2
-                continue
-            if isinstance(a, str) and not a.startswith("-"):
-                nid = a
+    affect compiled status.
+
+    The log only grows, and with hundreds of agents it grows fast, so the
+    counts so far are kept beside it with the offset they cover, and a call
+    reads what was appended since. The inode and the bytes just before that
+    offset say whether it is still the same log; if not, count afresh. Every
+    saved (offset, counts) pair is true on its own, so writers need no lock.
+    """
+    memo = os.path.join(shared_dir(), "lock-attempts.json")
+    counts, start = {}, 0
+    try:
+        log = open(telemetry_path(), "rb")
+    except FileNotFoundError:
+        return counts
+    with log:
+        inode = os.fstat(log.fileno()).st_ino
+
+        def mark(offset):
+            log.seek(max(0, offset - ATTEMPTS_MARK))
+            return log.read(min(offset, ATTEMPTS_MARK)).decode("latin-1")
+
+        try:
+            with open(memo, encoding="utf-8") as f:
+                saved = json.load(f)
+            if (saved["offset"] > 0 and saved["inode"] == inode
+                    and saved["mark"] == mark(saved["offset"])):
+                counts, start = dict(saved["counts"]), saved["offset"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass     # absent or damaged: it is only a shortcut
+        log.seek(start)
+        done, rest = start, b""
+        while True:
+            block = log.read(1 << 22)
+            if not block:
                 break
-            i += 1
-        if nid:
-            counts[nid] = counts.get(nid, 0) + 1
+            block = rest + block
+            whole = block.rfind(b"\n") + 1
+            _count_locks(block[:whole], counts)
+            done += whole
+            rest = block[whole:]
+        if done - start >= ATTEMPTS_SAVE:
+            try:
+                _publish(memo, json.dumps({"inode": inode, "offset": done,
+                                           "mark": mark(done), "counts": counts}))
+            except OSError:
+                pass
+        _count_locks(rest, counts)     # a line still missing its newline
     return counts
 
 
@@ -4900,9 +5081,8 @@ def cmd_lock(args):
 
 
 def cmd_unlock(args):
-    if read_lock(args.id) is None:
+    if not release_lock(args.id):
         return emit(args, {"status": "unlocked", "id": args.id}, f"no active lock on {args.id}")
-    os.unlink(_lock_path(args.id))
     return emit(args, {"status": "unlocked", "id": args.id}, f"UNLOCKED {args.id}")
 
 
@@ -5089,7 +5269,6 @@ TELEMETRY_EXTRA = {}  # commands may deposit counters (e.g. banner sizes)
 def record_telemetry(cmd, argv, code, ms, cpu_ms):
     try:
         path = telemetry_path()
-        os.makedirs(os.path.dirname(path), exist_ok=True)
         usage = resource.getrusage(resource.RUSAGE_SELF)
         rss_divisor = 1024 * 1024 if sys.platform == "darwin" else 1024
         entry = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "cmd": cmd,
@@ -5109,40 +5288,76 @@ def record_telemetry(cmd, argv, code, ms, cpu_ms):
             extra["lint"] = dict(sorted(LINT_COUNTS.items()))
         if extra:
             entry["extra"] = extra
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry) + "\n")
+        # One write() on an O_APPEND descriptor: lines from simultaneous
+        # commands follow one another, they never interleave.
+        line = (json.dumps(entry) + "\n").encode("utf-8")
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+        try:
+            fd = os.open(path, flags, 0o666)
+        except FileNotFoundError:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            fd = os.open(path, flags, 0o666)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
     except OSError:
         pass  # telemetry must never break a command
 
 
-def read_telemetry():
-    entries = []
+def _telemetry_rows():
     try:
         with open(telemetry_path(), encoding="utf-8") as f:
             for line in f:
                 try:
-                    entries.append(json.loads(line))
+                    yield json.loads(line)
                 except json.JSONDecodeError:
                     pass
     except FileNotFoundError:
         pass
-    return entries
+
+
+def read_telemetry():
+    return list(_telemetry_rows())
+
+
+def _last_telemetry(n):
+    """The last n rows, read from the end: the log can be very long."""
+    try:
+        log = open(telemetry_path(), "rb")
+    except FileNotFoundError:
+        return []
+    with log:
+        size, span = os.fstat(log.fileno()).st_size, 1 << 16
+        while True:
+            start = max(0, size - span)
+            log.seek(start)
+            lines = log.read(size - start).split(b"\n")
+            rows = []
+            for line in lines[1 if start else 0:]:  # the first is likely cut
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    pass
+            if len(rows) >= n or start == 0:
+                return rows[-n:]
+            span *= 4
 
 
 def cmd_telemetry(args):
-    entries = read_telemetry()
     if args.tail:
-        tail = entries[-args.tail:]
+        tail = (_last_telemetry(args.tail) if args.tail > 0
+                else read_telemetry()[-args.tail:])
         payload = {"status": "ok", "entries": tail}
         human = "\n".join(
             f"{e['ts']}  {e['cmd']:<10} "
             f"exit={e['exit']} {e['ms']}ms  {' '.join(map(str, e.get('argv', [])))}"
             for e in tail) or "(no telemetry)"
         return emit(args, payload, human)
-    if not entries:
-        return emit(args, {"status": "ok", "total": 0}, "(no telemetry yet)")
     per_cmd, per_exit, per_rule, per_repo = {}, {}, {}, {}
-    for e in entries:
+    total, first, last = 0, None, None
+    for e in _telemetry_rows():     # one at a time: never the whole log in memory
+        total, first, last = total + 1, first or e, e
         c = per_cmd.setdefault(e["cmd"], {
             "n": 0, "errors": 0, "ms": [], "cpu_ms": [], "rss_mb": [],
             "cache_hits": 0, "cache_misses": 0, "phases": {}})
@@ -5164,6 +5379,8 @@ def cmd_telemetry(args):
             per_repo[who] = per_repo.get(who, 0) + 1
         for rule, n in (extra.get("lint") or {}).items():
             per_rule[rule] = per_rule.get(rule, 0) + n
+    if not total:
+        return emit(args, {"status": "ok", "total": 0}, "(no telemetry yet)")
     unused = sorted(set(COMMANDS) - {"telemetry", "build", "relevant"} - set(per_cmd))
 
     def percentile(values, fraction):
@@ -5172,7 +5389,7 @@ def cmd_telemetry(args):
         ordered = sorted(values)
         return round(ordered[int((len(ordered) - 1) * fraction)], 2)
 
-    L = [f"{len(entries)} invocations, {entries[0]['ts']} .. {entries[-1]['ts']}", "",
+    L = [f"{total} invocations, {first['ts']} .. {last['ts']}", "",
          f"{'command':<12} {'n':>5} {'errs':>5} {'p50':>8} {'p90':>8} {'p99':>8} {'cache':>11}"]
     stats = {}
     for cmd in sorted(per_cmd, key=lambda c: -per_cmd[c]["n"]):
@@ -5200,7 +5417,7 @@ def cmd_telemetry(args):
             f"{w} {n}" for w, n in sorted(per_repo.items(), key=lambda kv: -kv[1]))]
     if unused:
         L += ["", "never used (candidates to rethink or cut): " + ", ".join(unused)]
-    payload = {"status": "ok", "total": len(entries), "per_command": stats,
+    payload = {"status": "ok", "total": total, "per_command": stats,
                "per_exit": per_exit, "per_rule": per_rule, "per_worker": per_repo,
                "never_used": unused, "log": telemetry_path()}
     return emit(args, payload, "\n".join(L))
@@ -5208,14 +5425,105 @@ def cmd_telemetry(args):
 
 COMMANDS = {}
 
+_FLAG = {"action": "store_true"}
+_JSON = ("--json", _FLAG)
+_ID = ("id", {})
 
-def main():
-    COMMANDS.update({
-        "check": cmd_check, "build": cmd_check, "preview": cmd_preview,
-        "status": cmd_status, "frontier": cmd_frontier, "why": cmd_why,
-        "context": cmd_context, "search": cmd_search, "relevant": cmd_search,
-        "impact": cmd_impact, "lock": cmd_lock, "unlock": cmd_unlock,
-        "site": cmd_site, "telemetry": cmd_telemetry})
+# (name, aliases, help, arguments): the whole command line, read by both
+# parsers below. Options are long, and either store_true or take one value.
+COMMAND_LINE = (
+    ("check", ("build",),
+     "compile + lint + duplicate detection; refresh FRONTIER.md",
+     (_JSON,
+      ("--changed", dict(_FLAG, help="duplicates and unattacked new holes are errors "
+                                     "for files changed vs HEAD")),
+      ("--strict", dict(_FLAG, help="fail on warnings")))),
+    ("preview", (), "research-state delta of the working tree vs HEAD", (_JSON,)),
+    ("status", (), "one-screen program state: goals, frontier, locks", (_JSON,)),
+    ("frontier", (), "open holes grouped by the goals they serve "
+     "(necessity-ranked, with the path each hole unblocks)",
+     (_JSON,
+      ("--goal", {"metavar": "ID",
+                  "help": "restrict to holes on live paths into this claim"}),
+      ("--flat", dict(_FLAG, help="ungrouped impact-ranked list (the pre-2.3 view)")))),
+    ("why", (), "derivation if established; decomposition, why-it-matters and "
+     "stakes-both-ways if open", (_JSON, _ID)),
+    ("context", (), "bounded context packet (statement, derivation, routes, "
+     "reusable claims, dead space)",
+     (_JSON, _ID,
+      ("--budget", {"type": int, "default": 8000, "help": "approx token budget"}))),
+    ("search", ("relevant",),
+     "lexical search over the graph (and notes/), reporting "
+     "each hit's compiled status; several queries sweep in one pass; "
+     "--similar ranks by similarity to a node id or free text",
+     (_JSON,
+      ("query", {"nargs": "+",
+                 "help": "one or more quoted queries; each is probed separately"}),
+      ("--limit", {"type": int, "default": 10}),
+      ("--notes", _FLAG),
+      ("--similar", dict(_FLAG, help="similarity mode (what `relevant` implies)")))),
+    ("impact", (), "what would change if this claim were established", (_JSON, _ID)),
+    ("lock", (), "claim a hole for --ttl (advisory; everyone is one team)",
+     (_JSON, _ID, ("--ttl", {"default": "45m"}))),
+    ("unlock", (), "release a claim", (_JSON, _ID)),
+    ("site", (), "generate the static HTML site",
+     (("--serve", dict(_FLAG, help="serve the generated site locally")),
+      ("--port", {"type": int, "default": 8000}))),
+    ("telemetry", (), "usage summary: what agents actually run",
+     (_JSON, ("--tail", {"type": int, "help": "show the last N raw entries"}))),
+)
+
+
+def _plain_args(argv):
+    """What argparse would return for a plainly spelled command, or None for
+    anything else: help, mistakes, abbreviations, `--opt=value`. Importing
+    argparse and building its parsers takes longer than answering a cached
+    query, and nearly every call an agent makes is a plain one."""
+    spec = next((arguments for name, aliases, _, arguments in COMMAND_LINE
+                 if argv and (argv[0] == name or argv[0] in aliases)), None)
+    if spec is None:
+        return None
+    values, options, slot = {"cmd": argv[0]}, {}, None
+    for name, how in spec:
+        if name.startswith("--"):
+            options[name] = how
+            values[name[2:]] = False if how.get("action") else how.get("default")
+        else:
+            slot = (name, how.get("nargs"))
+    words, i, last = [], 1, 0
+    while i < len(argv):
+        a = argv[i]
+        if a in options:
+            how = options[a]
+            if how.get("action"):
+                values[a[2:]] = True
+            else:
+                i += 1
+                if i == len(argv) or argv[i].startswith("-"):
+                    return None
+                try:
+                    values[a[2:]] = how.get("type", str)(argv[i])
+                except ValueError:
+                    return None
+        elif a.startswith("-") or (words and last != i - 1):
+            return None     # not ours, or positionals split by an option
+        else:
+            words.append(a)
+            last = i
+        i += 1
+    if slot is None or slot[1] is None:
+        if len(words) != (slot is not None):
+            return None
+        if slot:
+            values[slot[0]] = words[0]
+    elif words:
+        values[slot[0]] = words
+    else:
+        return None
+    return SimpleNamespace(**values)
+
+
+def _full_args(argv):
     class Parser(argparse.ArgumentParser):
         def error(self, message):  # usage errors must not collide with exit 2
             self.print_usage(sys.stderr)
@@ -5231,60 +5539,32 @@ def main():
                       "worker in the log.")
     p.add_argument("--version", action="version", version=f"cairn {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
-
-    def add(name, help_, *, jsonable=True, node_id=False, aliases=()):
+    for name, aliases, help_, arguments in COMMAND_LINE:
         sp = sub.add_parser(name, help=help_, aliases=list(aliases))
-        if jsonable:
-            sp.add_argument("--json", action="store_true")
-        if node_id:
-            sp.add_argument("id")
-        return sp
-
-    ck = add("check", "compile + lint + duplicate detection; refresh FRONTIER.md",
-             aliases=("build",))
-    ck.add_argument("--changed", action="store_true",
-                    help="duplicates and unattacked new holes are errors "
-                         "for files changed vs HEAD")
-    ck.add_argument("--strict", action="store_true", help="fail on warnings")
-    add("preview", "research-state delta of the working tree vs HEAD")
-    add("status", "one-screen program state: goals, frontier, locks")
-    fr = add("frontier", "open holes grouped by the goals they serve "
-             "(necessity-ranked, with the path each hole unblocks)")
-    fr.add_argument("--goal", metavar="ID",
-                    help="restrict to holes on live paths into this claim")
-    fr.add_argument("--flat", action="store_true",
-                    help="ungrouped impact-ranked list (the pre-2.3 view)")
-    add("why", "derivation if established; decomposition, why-it-matters and "
-        "stakes-both-ways if open", node_id=True)
-    cx = add("context", "bounded context packet (statement, derivation, routes, "
-             "reusable claims, dead space)", node_id=True)
-    cx.add_argument("--budget", type=int, default=8000, help="approx token budget")
-    se = add("search", "lexical search over the graph (and notes/), reporting "
-             "each hit's compiled status; several queries sweep in one pass; "
-             "--similar ranks by similarity to a node id or free text",
-             aliases=("relevant",))
-    se.add_argument("query", nargs="+",
-                    help="one or more quoted queries; each is probed separately")
-    se.add_argument("--limit", type=int, default=10)
-    se.add_argument("--notes", action="store_true")
-    se.add_argument("--similar", action="store_true",
-                    help="similarity mode (what `relevant` implies)")
-    add("impact", "what would change if this claim were established", node_id=True)
-    lk = add("lock", "claim a hole for --ttl (advisory; everyone is one team)",
-             node_id=True)
-    lk.add_argument("--ttl", default="45m")
-    add("unlock", "release a claim", node_id=True)
-    st = add("site", "generate the static HTML site", jsonable=False)
-    st.add_argument("--serve", action="store_true",
-                    help="serve the generated site locally")
-    st.add_argument("--port", type=int, default=8000)
-    tl = add("telemetry", "usage summary: what agents actually run")
-    tl.add_argument("--tail", type=int, help="show the last N raw entries")
-
-    if len(sys.argv) == 1:
+        for arg, how in arguments:
+            sp.add_argument(arg, **how)
+    if not argv:
         p.print_help()
         sys.exit(EXIT_USAGE)
-    args = p.parse_args()
+    return p.parse_args(argv)
+
+
+def main():
+    COMMANDS.update({
+        "check": cmd_check, "build": cmd_check, "preview": cmd_preview,
+        "status": cmd_status, "frontier": cmd_frontier, "why": cmd_why,
+        "context": cmd_context, "search": cmd_search, "relevant": cmd_search,
+        "impact": cmd_impact, "lock": cmd_lock, "unlock": cmd_unlock,
+        "site": cmd_site, "telemetry": cmd_telemetry})
+    if sys.argv[1:] == ["--version"]:
+        print(f"cairn {__version__}")
+        sys.exit(EXIT_OK)
+    args = _plain_args(sys.argv[1:]) or _full_args(sys.argv[1:])
+    if not getattr(args, "serve", False):
+        # The process ends with this command and the graph lives as long as
+        # it does: on a large one, collector passes that free nothing (the
+        # last of them at exit) cost as much as loading it.
+        gc.disable()
     fn = COMMANDS[args.cmd]
     t0 = time.perf_counter_ns()
     cpu0 = time.process_time_ns()
