@@ -5477,8 +5477,8 @@ COMMAND_LINE = (
 def _plain_args(argv):
     """What argparse would return for a plainly spelled command, or None for
     anything else: help, mistakes, abbreviations, `--opt=value`. Importing
-    argparse and building its parsers takes longer than answering a cached
-    query, and nearly every call an agent makes is a plain one."""
+    argparse and building its parsers costs 10-40 ms by Python version, and
+    nearly every call an agent makes is a plain one."""
     spec = next((arguments for name, aliases, _, arguments in COMMAND_LINE
                  if argv and (argv[0] == name or argv[0] in aliases)), None)
     if spec is None:
