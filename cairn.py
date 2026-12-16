@@ -2298,11 +2298,15 @@ def _repo_has(path):
         return False
 
 
-def _probe_file(path):
+def _file_there(path):
     has = _REPO_HAS.get(path)
     if has is None:
         has = _REPO_HAS[path] = _repo_has(path)
-    FILE_PROBES[path] = has
+    return has
+
+
+def _probe_file(path):
+    has = FILE_PROBES[path] = _file_there(path)
     return has
 
 
@@ -3973,10 +3977,11 @@ _MARKUP_WORDS = frozenset(_ID_TOKEN.findall(" ".join([
     "target blank rel noopener"])))
 
 
-def _digest(text):
+def _digest(data):
     import hashlib
-    return hashlib.blake2b(text.encode("utf-8", "surrogatepass"),
-                           digest_size=12).hexdigest()
+    if isinstance(data, str):
+        data = data.encode("utf-8", "surrogatepass")
+    return hashlib.blake2b(data, digest_size=12).hexdigest()
 
 
 def _file_sig(st):
@@ -4057,9 +4062,9 @@ def _render_site_job(job, ids):
 
     An item is [file, title, head, text, verbatim, (size, sig) of a page that
     already ends in this text's HTML or None, whether that page is itself
-    current, JSON before the HTML in the shard, JSON after it].  Returns, per item, None for a page
-    left alone or [size, sig, dependencies or None if they were not re-derived],
-    and the shard's identity."""
+    current, JSON before the HTML in the shard, JSON after it].  Returns, per
+    item, None for a page left alone or [size, sig, dependencies or None if
+    they were not derived again], and the shard's identity."""
     rows, shard = [], []
     for name, title, head, text, verbatim, have, current, before, after in job["items"]:
         path, deps = os.path.join(SITE_DIR, name), None
@@ -4220,7 +4225,7 @@ def _generator_id():
     """Digest of everything that shapes a page without being in the graph."""
     try:
         with open(__file__, "rb") as f:
-            program = f.read().hex()
+            program = _digest(f.read())
     except (OSError, NameError):
         program = __version__
     return _digest(repr((SITE_STATE_FORMAT, sys.version, program)))
@@ -4270,24 +4275,26 @@ class _SiteBuild:
             self.old["pages"] = {}
         self.files = {}       # site-relative name -> identity, as found
         for sub_dir in ("", "data/"):
-            try:
-                with os.scandir(os.path.join(SITE_DIR, sub_dir)) as scan:
-                    self.files.update((sub_dir + e.name, _file_sig(e.stat()))
-                                      for e in scan if e.is_file())
-            except OSError:
-                pass
+            with os.scandir(os.path.join(SITE_DIR, sub_dir)) as scan:
+                for entry in scan:
+                    try:
+                        st = entry.stat()
+                        if (entry.name.startswith(".") and entry.name.endswith(".tmp")
+                                and st.st_mtime < time.time() - 3600):
+                            os.unlink(entry.path)   # a killed build's
+                        else:
+                            self.files[sub_dir + entry.name] = _file_sig(st)
+                    except OSError:
+                        pass   # another build is at work here too
         self.renderer = _SiteRenderer(ids)
 
     def _text_current(self, row, text, digest):
         """Would this text render to the HTML it rendered to last time?"""
         if row[P_TEXT] != digest:
             return False
-        for path in row[P_FILES]:
-            if not _probe_file(path):
-                return False
-        for path in row[P_ABSENT]:
-            if _probe_file(path):
-                return False
+        if (not all(map(_file_there, row[P_FILES]))
+                or any(map(_file_there, row[P_ABSENT]))):
+            return False
         moved = self.moved
         if not moved or row[P_WORDS] is None:
             return True
@@ -4387,6 +4394,10 @@ def write_file_pages(build, web, ref, referenced):
         if not todo:
             break
         late = []
+        unseen = [os.path.join(REPO, path) for path in todo
+                  if file_page_name(path) not in build.old["pages"]]
+        build.renderer.start(site_workers(
+            sum(os.path.getsize(path) for path in unseen if os.path.isfile(path))))
         for row in build.render(stale_pages(todo, set(), late)):
             referenced.update(row[P_FILES])
         if late:
