@@ -4180,32 +4180,40 @@ window.addEventListener('DOMContentLoaded',function(){
 # Search is over ids, titles and rendered statements at once, ranked so that
 # an exact id beats a prefix beats a title hit beats a body hit -- typing a
 # slug goes straight there, typing a phrase finds the node that argues it.
+# Statements are read only when ids and titles leave room in the list, since
+# no statement hit can outrank one of those: in shards, as they arrive, a few
+# milliseconds at a time, so that typing never waits for the corpus.
 SEARCH_JS = r"""
 (function(){
 var $=function(i){return document.getElementById(i)};
 var pal=$('pal'),q=$('palq'),hits=$('palhits'),scrim=$('scrim'),cnt=$('palcount');
-var CORPUS=null,loading=null,rows=[],cur=0;
+var CORPUS=null,ROW={},TEXT=[],rows=[],cur=0,search=0,LIMIT=40;
+var idOrder=new Intl.Collator().compare;
 function corpus(){
  if(CORPUS)return CORPUS;
- var base=[];
+ CORPUS=[];
+ var add=function(id,kind,status,goal,title){CORPUS.push(ROW[id]={id:id,
+  kind:kind,status:status,goal:goal,title:title,text:'',lid:id.toLowerCase(),
+  lti:title.toLowerCase()})};
  for(var i=0;i<DATA.claims.length;i++){var c=DATA.claims[i];
-  base.push({id:c.id,kind:'claim',status:c.status,goal:c.goal,
-   title:c.title,text:''})}
+  add(c.id,'claim',c.status,c.goal,c.title)}
  var R=DATA.routes||{};
- for(var k in R)base.push({id:k,kind:'route',status:R[k].status||'',
-   title:R[k].title||k,text:''});
- return base;
+ for(var k in R)add(k,'route',R[k].status||'',false,R[k].title||k);
+ return CORPUS;
 }
-function loadCorpus(){
- if(CORPUS||loading)return loading;
- loading=fetch('data/search.json').then(function(r){
+// One shard of statements: a promise of its rows, or of none if unreadable.
+function texts(k){
+ if(k<DATA.texts&&!TEXT[k])TEXT[k]=fetch('data/search-'+k+'.json').then(function(r){
   if(!r.ok)throw new Error('search index unavailable');return r.json()})
-  .then(function(x){CORPUS=x;render();return x})
-  .catch(function(){return corpus()});
- return loading;
+  .then(function(x){
+   var out=[];
+   for(var id in x)if(ROW[id]){ROW[id].text=x[id];out.push(ROW[id])}
+   return out})
+  .catch(function(){return []});
+ return TEXT[k];
 }
 function score(o,ql,ws){
- var id=o.id.toLowerCase(),ti=o.title.toLowerCase(),s=0,i;
+ var id=o.lid,ti=o.lti,s=0,i;
  if(id===ql)return 1000;
  if(id.indexOf(ql)===0)s=Math.max(s,600);
  else if((i=id.indexOf(ql))>=0)s=Math.max(s,420-i);
@@ -4215,11 +4223,16 @@ function score(o,ql,ws){
   var all=true;for(i=0;i<ws.length;i++)if(ti.indexOf(ws[i])<0){all=false;break}
   if(all)s=Math.max(s,300);
  }
- if(!s){var j=o.text.toLowerCase().indexOf(ql);
-  if(j>=0)s=150-Math.min(j/60,60);
-  else if(ws.length>1){var a2=true;
-   for(i=0;i<ws.length;i++)if(o.text.toLowerCase().indexOf(ws[i])<0){a2=false;break}
-   if(a2)s=80}}
+ return bonus(o,s);
+}
+function scoreText(o,ql,ws){
+ var t=o.text.toLowerCase(),j=t.indexOf(ql),i;
+ if(j>=0)return bonus(o,150-Math.min(j/60,60));
+ if(ws.length<2)return 0;
+ for(i=0;i<ws.length;i++)if(t.indexOf(ws[i])<0)return 0;
+ return bonus(o,80);
+}
+function bonus(o,s){
  if(s){if(o.goal)s+=45;if(o.kind==='claim')s+=12}
  return s;
 }
@@ -4237,19 +4250,45 @@ function snippet(o,ql){
  return (a?'…':'')+mark(o.text.slice(a,b),ql)+(b<o.text.length?'…':'');
 }
 function render(){
- var ql=q.value.trim().toLowerCase();
- rows=[];
- if(ql){
-  var ws=ql.split(/\s+/).filter(Boolean),C=corpus(),scored=[];
-  for(var i=0;i<C.length;i++){var s=score(C[i],ql,ws);if(s>0)scored.push([s,C[i]])}
-  scored.sort(function(a,b){return b[0]-a[0]||a[1].id.localeCompare(b[1].id)});
-  rows=scored.slice(0,40).map(function(p){return p[1]});
- }
- cur=0;
+ var ql=q.value.trim().toLowerCase(),mine=++search;
+ rows=[];cur=0;
  if(!ql){hits.innerHTML='';cnt.textContent='';return}
+ var ws=ql.split(/\s+/).filter(Boolean),C=corpus(),scored=[],rest=new Set();
+ for(var i=0;i<C.length;i++){var s=score(C[i],ql,ws);
+  if(s>0)scored.push([s,C[i]]);else rest.add(C[i])}
+ if(scored.length>=LIMIT||!DATA.texts){show_(scored,ql,true);return}
+ show_(scored,ql,false);
+ var k=0,shown=scored.length,painted=Date.now();
+ (function next(){
+  if(mine!==search)return;
+  if(k>=DATA.texts){show_(scored,ql,true);return}
+  for(var ahead=1;ahead<6;ahead++)texts(k+ahead);
+  texts(k++).then(function(part){
+   var at=0;
+   (function slice(){
+    if(mine!==search)return;
+    var stop=Date.now()+8;
+    while(at<part.length&&Date.now()<stop){
+     var o=part[at++];
+     if(rest.has(o)){var s=scoreText(o,ql,ws);if(s>0)scored.push([s,o])}
+    }
+    if(scored.length>shown&&Date.now()>painted+200){
+     show_(scored,ql,false);shown=scored.length;painted=Date.now()}
+    if(at<part.length)setTimeout(slice,0);else if(k%8)next();else setTimeout(next,0);
+   })();
+  });
+ })();
+}
+// Draw the best hits so far; a selection already moved stays on its row.
+function show_(scored,ql,done){
+ var kept=cur&&rows[cur];
+ scored.sort(function(a,b){return b[0]-a[0]||idOrder(a[1].id,b[1].id)});
+ rows=scored.slice(0,LIMIT).map(function(p){return p[1]});
+ cur=Math.max(0,kept?rows.indexOf(kept):0);
  if(!rows.length){
-  hits.innerHTML='<li class="sel"><span class="ttl">No match for &ldquo;'
-   +esc(q.value.trim())+'&rdquo;</span></li>';cnt.textContent='0 results';return}
+  hits.innerHTML='<li class="sel"><span class="ttl">'+(done?'No match for &ldquo;'
+   +esc(q.value.trim())+'&rdquo;':'Reading statements&hellip;')+'</span></li>';
+  cnt.textContent=done?'0 results':'';return}
  hits.innerHTML=rows.map(function(o,i){
   var chip=o.kind==='route'
    ?'<span class="chip route">'+(o.status==='INVALIDATED'?'failed':'route')+'</span>'
@@ -4258,7 +4297,8 @@ function render(){
   return '<li class="'+(i===cur?'sel':'')+'" data-i="'+i+'">'+chip
    +'<span class="ttl">'+mark(o.title,ql)+'<span class="sub">'+mark(o.id,ql)
    +'</span>'+(sn?'<span class="snip">'+sn+'</span>':'')+'</span></li>'}).join('');
- cnt.textContent=rows.length+(rows.length===40?'+ results':' results');
+ cnt.textContent=rows.length+(rows.length===LIMIT?'+ results':' results')
+  +(done?'':', reading statements\u2026');
  Array.prototype.forEach.call(hits.children,function(li){
   li.onmouseenter=function(){sel(+li.dataset.i)};
   li.onclick=function(){go(+li.dataset.i)}});
@@ -4278,7 +4318,7 @@ function go(i){
  selectById(o.id);
 }
 function open_(){pal.classList.add('on');scrim.classList.add('on');
- q.value='';render();loadCorpus();setTimeout(function(){q.focus()},20)}
+ q.value='';render();setTimeout(function(){q.focus()},20)}
 function close(){pal.classList.remove('on');scrim.classList.remove('on');q.blur()}
 $('openSearch').onclick=open_;
 scrim.onclick=close;
@@ -4412,152 +4452,175 @@ _PATHRE = re.compile(r"[\w./-]+\.(?:md|py|lean|tex|json|ya?ml|sh|toml|txt|cff|g)
 _LEANRE = re.compile(r"^[A-Za-z][\w']*(?:\.[A-Za-z][\w']*)+$")
 
 
+# What one character becomes, precomputed: the translator visits every character
+# of every formula, so its common cases are a dict probe, not a chain of tests.
+_OPS_AT = {}      # first character -> the ASCII operators it can begin
+for _a, _t in ASCII_OPS:
+    _OPS_AT.setdefault(_a[0], []).append((_a, len(_a), ("rel", _t)))
+_CHAR_ATOM = {ch: ("rel" if ch in "=<>" else "punct", ch)
+              for ch in "+-*/=<>()[]|,.:;!?'"}
+_CHAR_ATOM.update((ch, ("punct", "\\" + ch)) for ch in "{}%#&$")
+_CHAR_ATOM["~"] = ("op", r"\sim")
+_CHAR_ATOM.update((ch, ("op", t)) for ch, t in TEX_UNICODE.items())
+_CHAR_ATOM[" "] = ("sp", " ")
+_TOKEN_ATOM = {}  # token -> atom, filled as tokens are met (bounded below)
+# Longest first where one can begin another, as the parser below takes them.
+_TEX_TOKEN = re.compile("|".join([
+    r"[a-z]+(?:-[a-z]+)+", r"[A-Za-z]+", r"[0-9]+(?:\.[0-9]+)?", " ",
+    *(re.escape(a) for a, _ in ASCII_OPS),
+    r"[_^](?:\([^()]*\)|\{[^{}]*\}|[-+]?[A-Za-z0-9]+|[*'])",
+    "[" + "".join(SUB_DIGITS) + "]+", "[" + "".join(SUP_DIGITS) + "]+", "."]),
+    re.S)
+_TEX_WORD = re.compile(r"[A-Za-z]+")
+_TEX_NUMBER = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+_TEX_SCRIPT = re.compile(r"[-+]?[A-Za-z0-9]+|[*']")
+_TEX_HYPHENATED = re.compile(r"[a-z]+(?:-[a-z]+)+")
+_TEX_COMMAND_END = re.compile(r"\\[A-Za-z]+$")
+
+
+def _word_atom(w):
+    if w in GREEK_WORDS:
+        return ("var", GREEK_WORDS[w])
+    if w in OP_WORDS:
+        return ("op", OP_WORDS[w])
+    if len(w) == 1:
+        return ("var", w)
+    if w.lower() in MATH_STOPWORDS:
+        return ("word", r"\text{" + w + "}")
+    return ("var", r"\mathrm{" + w + "}")
+
+
 def _tex_atoms(src):
     """Translate the shorthand into (kind, tex) atoms, or None to decline."""
+    atoms = []
+    for tok in _TEX_TOKEN.findall(src):
+        atom = _TOKEN_ATOM.get(tok)
+        if atom is None:
+            parsed = _parse_tex_atoms(tok)
+            # False: nothing containing this can be translated.  Empty: the
+            # token is not one atom by itself, so read it in its surroundings.
+            atom = (False if parsed is None and tok not in "_^" else
+                    parsed[0] if parsed and len(parsed) == 1 else ())
+            if len(_TOKEN_ATOM) < 100_000:
+                _TOKEN_ATOM[tok] = atom
+        if not atom:
+            return None if atom is False else _parse_tex_atoms(src)
+        atoms.append(atom)
+    return atoms
+
+
+def _parse_tex_atoms(src):
+    """_tex_atoms, one character after another."""
     atoms, i, n = [], 0, len(src)
     while i < n:
         ch = src[i]
+        if ch in _OPS_AT:
+            for a, size, atom in _OPS_AT[ch]:
+                if src.startswith(a, i):
+                    atoms.append(atom)
+                    i += size
+                    break
+            else:
+                atoms.append(_CHAR_ATOM[ch])
+                i += 1
+            continue
+        atom = _CHAR_ATOM.get(ch)
+        if atom:
+            atoms.append(atom)
+            i += 1
+            continue
+        m = _TEX_WORD.match(src, i)
+        if m:
+            w, end = m.group(0), m.end()
+            # a hyphenated lowercase phrase is English, not a product
+            if end < n and src[end] == "-":
+                hy = _TEX_HYPHENATED.match(src, i)
+                if hy and not any(p in GREEK_WORDS or p in OP_WORDS
+                                  for p in hy.group(0).split("-")):
+                    atoms.append(("word", r"\text{" + hy.group(0) + "}"))
+                    i = hy.end()
+                    continue
+            atoms.append(_word_atom(w))
+            i = end
+            continue
+        if ch == "_" or ch == "^":
+            j = i + 1
+            if j < n and src[j] in "({":
+                close = ")" if src[j] == "(" else "}"
+                depth, k = 1, j + 1
+                while k < n and depth:
+                    if src[k] == src[j]:
+                        depth += 1
+                    elif src[k] == close:
+                        depth -= 1
+                    k += 1
+                if depth:
+                    return None
+                inner = _tex_atoms(src[j + 1:k - 1])
+                if inner is None:
+                    return None
+                atoms.append(("script", ch + "{" + _join_atoms(inner) + "}"))
+                i = k
+                continue
+            m = _TEX_SCRIPT.match(src, j)
+            if not m:
+                return None
+            tok = m.group(0)
+            if len(tok) > 1 and tok.isalpha():
+                tok = GREEK_WORDS.get(tok) or r"\mathrm{" + tok + "}"
+            atoms.append(("script", ch + "{" + tok + "}"))
+            i = m.end()
+            continue
         if ch.isspace():
             atoms.append(("sp", " "))
             i += 1
             continue
-        if ch in "\\@`\u00a0":
-            return None
-        for a, t in ASCII_OPS:
-            if src.startswith(a, i):
-                atoms.append(("rel", t))
-                i += len(a)
+        for mark, digits in (("_{", SUB_DIGITS), ("^{", SUP_DIGITS)):
+            if ch in digits:
+                run = ""
+                while i < n and src[i] in digits:
+                    run += digits[src[i]]
+                    i += 1
+                atoms.append(("script", mark + run + "}"))
                 break
         else:
-            if ch in ("_", "^"):
-                j = i + 1
-                if j < n and src[j] in "({":
-                    close = ")" if src[j] == "(" else "}"
-                    depth, k = 1, j + 1
-                    while k < n and depth:
-                        if src[k] == src[j]:
-                            depth += 1
-                        elif src[k] == close:
-                            depth -= 1
-                        k += 1
-                    if depth:
-                        return None
-                    inner = _tex_atoms(src[j + 1:k - 1])
-                    if inner is None:
-                        return None
-                    atoms.append(("script", ch + "{" + _join_atoms(inner) + "}"))
-                    i = k
-                    continue
-                m = re.match(r"[-+]?[A-Za-z0-9]+|[*']", src[j:])
-                if not m:
-                    return None
-                tok = m.group(0)
-                if re.fullmatch(r"[A-Za-z]{2,}", tok):
-                    tok = (GREEK_WORDS.get(tok) or r"\mathrm{" + tok + "}")
-                atoms.append(("script", ch + "{" + tok + "}"))
-                i = j + m.end()
-                continue
-            if ch in SUB_DIGITS:
-                run = ""
-                while i < n and src[i] in SUB_DIGITS:
-                    run += SUB_DIGITS[src[i]]
-                    i += 1
-                atoms.append(("script", "_{" + run + "}"))
-                continue
-            if ch in SUP_DIGITS:
-                run = ""
-                while i < n and src[i] in SUP_DIGITS:
-                    run += SUP_DIGITS[src[i]]
-                    i += 1
-                atoms.append(("script", "^{" + run + "}"))
-                continue
-            if ch in TEX_UNICODE:
-                atoms.append(("op", TEX_UNICODE[ch]))
-                i += 1
-                continue
-            if ch == "\u0304":  # combining macron: bar the previous atom
+            if ch == "̄":  # combining macron: bar the previous atom
                 for k in range(len(atoms) - 1, -1, -1):
                     if atoms[k][0] in ("var", "word"):
                         atoms[k] = (atoms[k][0], r"\bar{" + atoms[k][1] + "}")
                         break
                 i += 1
                 continue
-            if ch.isalpha():
-                # a hyphenated lowercase phrase is English, not a product
-                hy = re.match(r"[a-z]+(?:-[a-z]+)+", src[i:])
-                if hy and not any(p in GREEK_WORDS or p in OP_WORDS
-                                  for p in hy.group(0).split("-")):
-                    atoms.append(("word", r"\text{" + hy.group(0) + "}"))
-                    i += hy.end()
-                    continue
-                m = re.match(r"[A-Za-z]+", src[i:])
-                if not m:
-                    return None  # a letter with no translation: stay verbatim
-                w = m.group(0)
-                i += m.end()
-                if w in GREEK_WORDS:
-                    atoms.append(("var", GREEK_WORDS[w]))
-                elif w in OP_WORDS:
-                    atoms.append(("op", OP_WORDS[w]))
-                elif len(w) == 1:
-                    atoms.append(("var", w))
-                elif w.lower() in MATH_STOPWORDS:
-                    atoms.append(("word", r"\text{" + w + "}"))
-                else:
-                    atoms.append(("var", r"\mathrm{" + w + "}"))
-                continue
-            if ch.isdigit():
-                m = re.match(r"[0-9]+(?:\.[0-9]+)?", src[i:])
-                atoms.append(("num", m.group(0)))
-                i += m.end()
-                continue
-            if ch in "+-*/=<>()[]|,.:;!?'":
-                atoms.append(("rel" if ch in "=<>" else "punct", ch))
-                i += 1
-                continue
-            if ch in "{}":
-                atoms.append(("punct", "\\" + ch))
-                i += 1
-                continue
-            if ch in "%#&$":
-                atoms.append(("punct", "\\" + ch))
-                i += 1
-                continue
-            if ch == "~":
-                atoms.append(("op", r"\sim"))
-                i += 1
-                continue
-            return None
+            m = _TEX_NUMBER.match(src, i)
+            if not m:
+                return None  # no translation: stay verbatim
+            atoms.append(("num", m.group(0)))
+            i = m.end()
     return atoms
 
 
 def _join_atoms(atoms):
-    out = []
-    for k, (kind, tex) in enumerate(atoms):
-        if kind == "sp":
-            prev = nxt = None
-            for j in range(k - 1, -1, -1):
-                if atoms[j][0] != "sp":
-                    prev = atoms[j][0]
-                    break
-            for j in range(k + 1, len(atoms)):
-                if atoms[j][0] != "sp":
-                    nxt = atoms[j][0]
-                    break
-            if prev in ("word", "var", "num") and nxt in ("word", "var", "num"):
-                out.append(r"\ ")
-            continue
-        out.append(tex)
     # `\to R` not `\toR`: a command that runs into a letter is a different,
     # undefined command.  Done at token boundaries, where the split is known --
     # a regex over the joined string backtracks into `\thet`+`a`.
-    joined = []
-    for k, piece in enumerate(out):
-        joined.append(piece)
-        nxt = out[k + 1] if k + 1 < len(out) else ""
-        if re.search(r"\\[A-Za-z]+$", piece) and nxt[:1].isalpha():
-            joined.append(" ")
-    return "".join(joined)
+    out, prev, last, gap = [], None, "", 0
+    for kind, tex in atoms:
+        if kind == "sp":
+            gap += 1
+            continue
+        if gap:
+            if prev in _SPACED and kind in _SPACED:
+                out.append(r"\ " * gap)
+                last = r"\ "
+            gap = 0
+        if tex[:1].isalpha() and _TEX_COMMAND_END.search(last):
+            out.append(" ")
+        out.append(tex)
+        prev, last = kind, tex
+    return "".join(out)
+
+
+_SPACED = frozenset(("word", "var", "num"))
 
 
 def house_to_tex(src):
@@ -4571,36 +4634,44 @@ def house_to_tex(src):
     return tex or None
 
 
+_COMMAND_LINE = re.compile(
+    r"(?:bin/|\./|python3?\s|git\s|lake\s|grep\s|cairn\s|msi\s|"
+    r"sed\s|awk\s|rsync\s|gh\s)")
+_CONSTANT = re.compile(r"[A-Z][A-Z0-9_]{3,}$")
+_YAML_KEY = re.compile(r"[a-z_]+:\s*($|\[|\{)")
+_GLOB = re.compile(r"(?:[A-Za-z0-9_]{3,}|/)\*")
+_WORD_SLASH = re.compile(r"[A-Za-z0-9_]{3,}/[A-Za-z0-9_]{3,}")
+_ID_LIKE = re.compile(r"[a-z0-9][a-z0-9-]{3,}")
+_MATH_CHAR = re.compile("[" + "".join(map(re.escape, sorted(_MATH_UNI))) + "]")
+_MATH_SIGN = re.compile(r"[=<>]|[_^][({A-Za-z0-9]")
+_MATH_NAMES = frozenset(GREEK_WORDS) | frozenset(OP_WORDS)
+_WORD_RUN = re.compile(r"\w+")
+_SHORT_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_^{}()'-]{0,3}")
+_FRACTION = re.compile(r"[0-9]+(?:[/^][0-9]+)+")
+
+
 def is_math_source(s, ids=()):
     """Should this verbatim span be typeset as mathematics?"""
     t = s.strip()
     if not t or t in ids or len(t) > 400:
         return False
-    if _PATHRE.search(t) or _LEANRE.match(t) or _SLUGRE.match(t):
+    if "." in t and (_PATHRE.search(t) or _LEANRE.match(t)):
         return False
-    if re.match(r"^(?:bin/|\./|python3?\s|git\s|lake\s|grep\s|cairn\s|msi\s|"
-                r"sed\s|awk\s|rsync\s|gh\s)", t):
+    if "-" in t and _SLUGRE.match(t):
         return False
-    if re.match(r"^[A-Z][A-Z0-9_]{3,}$", t) or re.search(r"arXiv|doi:", t):
+    if ":" in t and (t[-1] == ":" or "doi:" in t or _YAML_KEY.match(t)):
         return False
-    if re.match(r"^[a-z_]+:\s*($|\[|\{)", t) or t.endswith(":"):
+    if "*" in t and _GLOB.search(t):
         return False
-    if re.search(r"(?:[A-Za-z0-9_]{3,}|/)\*", t):
+    if _COMMAND_LINE.match(t) or _CONSTANT.match(t) or "arXiv" in t:
         return False
-    if re.search(r"[A-Za-z0-9_]{3,}/[A-Za-z0-9_]{3,}", t) \
-            and not any(c in _MATH_UNI for c in t):
+    special = _MATH_CHAR.search(t)
+    if not special and "/" in t and _WORD_SLASH.search(t):
         return False
-    if any(w in ids for w in re.findall(r"[a-z0-9][a-z0-9-]{3,}", t)):
-        return False
-    signal = (any(c in _MATH_UNI for c in t)
-              or re.search(r"[_^][({A-Za-z0-9]", t)
-              or re.search(r"\b(" + "|".join(GREEK_WORDS) + r")\b", t)
-              or re.search(r"\b(" + "|".join(re.escape(w) for w in OP_WORDS) + r")\b", t)
-              or re.search(r"(<=|>=|!=|->|=>|\|->|~=|<=>)", t)
-              or re.search(r"[=<>]", t)
-              or re.fullmatch(r"[A-Za-z][A-Za-z0-9_^{}()'-]{0,3}", t)
-              or re.fullmatch(r"[0-9]+(?:[/^][0-9]+)+", t))
-    return bool(signal)
+    signal = (special or _MATH_SIGN.search(t)
+              or not _MATH_NAMES.isdisjoint(_WORD_RUN.findall(t))
+              or _SHORT_NAME.fullmatch(t) or _FRACTION.fullmatch(t))
+    return bool(signal) and not any(w in ids for w in _ID_LIKE.findall(t))
 
 
 def tex_span(src, ids=(), display=False):
@@ -4615,6 +4686,11 @@ def tex_span(src, ids=(), display=False):
             f"{html.escape(tex)}</span>")
 
 
+_NOT_FORMULA = re.compile(
+    r"[│├└┌┬┴┼─┐╭╰•]|\[(?:OPEN|REFUTED|✓|✗)\]|^\s*[-*+]\s|\]\(|^#|"
+    r"^\s{0,3}\w[\w .]{0,40}:\s*$")
+
+
 def math_block(body, ids=()):
     """Display math for a fenced block, or None to keep it preformatted."""
     lines = [ln for ln in body.split("\n")]
@@ -4623,10 +4699,7 @@ def math_block(body, ids=()):
         return None
     for ln in live:
         # drawings, listings, tables and prose are not formulas
-        if re.search(r"[│├└┌┬┴┼─┐╭╰•]|\[(?:OPEN|REFUTED|✓|✗)\]|^\s*[-*+]\s|\]\(|^#|"
-                     r"^\s{0,3}\w[\w .]{0,40}:\s*$", ln):
-            return None
-        if len(ln) > 200:
+        if len(ln) > 200 or _NOT_FORMULA.search(ln):
             return None
         if not is_math_source(ln, ids):
             return None
@@ -4640,7 +4713,11 @@ def math_block(body, ids=()):
     return '<div class="mathblock">' + "".join(out) + "</div>"
 
 
-REFERENCED_FILES = set()
+# Every repository file the text rendered since the last clear() asked about,
+# and whether it was there.  A page depends on both answers: a file that
+# appears turns a mention into a link, one that vanishes turns it back.
+FILE_PROBES = {}
+_REPO_HAS = {}    # path -> _repo_has(path), for the length of one build
 _FILE_MENTION = re.compile(
     r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\.(?:md|lean|py|tex|json|ya?ml|toml|sh|txt|cff|g))"
     r"((?::\d+(?:[-–]\d+)?)?)")
@@ -4659,13 +4736,34 @@ def _repo_has(path):
         return False
 
 
+def _file_there(path):
+    has = _REPO_HAS.get(path)
+    if has is None:
+        has = _REPO_HAS[path] = _repo_has(path)
+    return has
+
+
+def _probe_file(path):
+    has = FILE_PROBES[path] = _file_there(path)
+    return has
+
+
+_TAG = re.compile(r"(<[^>]+>)")
+_FILE_EXT = re.compile(r"\.(?:md|lean|py|tex|json|ya?ml|toml|sh|txt|cff|g)")
+_PIN_RANGE = re.compile(r"[-–]")
+
+
 def linkify_prose(html_str):
     """Make URLs and file mentions clickable in already-escaped HTML.
 
     File mentions resolve to this site's own rendered page for the file, not
     to the source host: a reader following a reference should land where the
     mathematics is typeset, and should not need an account to read it."""
-    parts = re.split(r"(<[^>]+>)", html_str)
+    # Most prose names neither, and then nothing below can change a byte.
+    urls = "http" in html_str
+    if not urls and not ("." in html_str and _FILE_EXT.search(html_str)):
+        return html_str
+    parts = _TAG.split(html_str)
     out, in_a = [], 0
     for part in parts:
         if part.startswith("<"):
@@ -4678,23 +4776,31 @@ def linkify_prose(html_str):
         if in_a:
             out.append(part)
             continue
-        part = _URL.sub(
-            lambda m: f'<a href="{m.group(1)}" target="_blank" rel="noopener">'
-                      f"{m.group(1)}</a>", part)
-
-        def fileref(m):
-            path, pin = m.group(1), m.group(2)
-            if not _repo_has(path):
-                return m.group(0)
-            REFERENCED_FILES.add(path)
-            frag = ""
-            if pin:
-                frag = "#L" + re.split(r"[-–]", pin[1:])[0]
-            return (f'<a class="fileref" href="{file_page_name(path)}{frag}">'
-                    f"{path}{pin}</a>")
-
-        out.append(_FILE_MENTION.sub(fileref, part))
+        if urls and "http" in part:
+            part = _URL.sub(r'<a href="\1" target="_blank" rel="noopener">\1</a>',
+                            part)
+        if "." in part and _FILE_EXT.search(part):
+            part = _FILE_MENTION.sub(_file_link, part)
+        out.append(part)
     return "".join(out)
+
+
+def _file_link(m):
+    path, pin = m.group(1), m.group(2)
+    if not _probe_file(path):
+        return m.group(0)
+    frag = "#L" + _PIN_RANGE.split(pin[1:])[0] if pin else ""
+    return (f'<a class="fileref" href="{file_page_name(path)}{frag}">'
+            f"{path}{pin}</a>")
+
+
+_CODE_SPAN = re.compile(r"`([^`]+)`")
+_BOLD = re.compile(r"\*\*([^*]+)\*\*")
+_EMPHASIS = re.compile(r"(?<![\w*])\*([^*]+)\*(?![\w*])")
+_MD_LINK = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+_HELD = re.compile(r"\x00(\d+)\x00")
+_HEADING = re.compile(r"(#{1,4})\s+(.*)$")
+_BULLET = re.compile(r"\s*[-*]\s+")
 
 
 def md_to_html(md, ids=(), tex_cache=None):
@@ -4720,13 +4826,18 @@ def md_to_html(md, ids=(), tex_cache=None):
                         + "</code>")
             return "\x00%d\x00" % (len(held) - 1)
 
-        s = re.sub(r"`([^`]+)`", hold, s)
+        if "`" in s:
+            s = _CODE_SPAN.sub(hold, s)
         s = html.escape(s, quote=False)
-        s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
-        s = re.sub(r"(?<![\w*])\*([^*]+)\*(?![\w*])", r"<em>\1</em>", s)
-        s = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r'<a href="\2">\1</a>', s)
+        if "*" in s:
+            s = _BOLD.sub(r"<strong>\1</strong>", s)
+            s = _EMPHASIS.sub(r"<em>\1</em>", s)
+        if "](" in s:
+            s = _MD_LINK.sub(r'<a href="\2">\1</a>', s)
         s = linkify_prose(s)
-        return re.sub(r"\x00(\d+)\x00", lambda m: held[int(m.group(1))], s)
+        if "\x00" in s:
+            s = _HELD.sub(lambda m: held[int(m.group(1))], s)
+        return s
 
     def flush_para():
         if para:
@@ -4740,12 +4851,13 @@ def md_to_html(md, ids=(), tex_cache=None):
             in_list = False
 
     for line in md.split("\n"):
-        if line.strip().startswith("```"):
+        text = line.strip()
+        if text.startswith("```"):
             flush_para()
             flush_list()
             if not in_code:
                 in_code = True
-                fence[0] = line.strip()[3:].strip().lower() in ("math", "latex", "tex")
+                fence[0] = text[3:].strip().lower() in ("math", "latex", "tex")
                 fence_buf.clear()
             else:
                 in_code = False
@@ -4763,25 +4875,26 @@ def md_to_html(md, ids=(), tex_cache=None):
         if in_code:
             fence_buf.append(line)
             continue
-        m = re.match(r"^(#{1,4})\s+(.*)$", line)
+        m = _HEADING.match(line) if line[:1] == "#" else None
         if m:
             flush_para()
             flush_list()
             lvl = len(m.group(1)) + 1
             out.append(f"<h{lvl}>{inline(m.group(2))}</h{lvl}>")
             continue
-        if re.match(r"^\s*[-*]\s+", line):
+        m = _BULLET.match(line) if text[:1] in ("-", "*") else None
+        if m:
             flush_para()
             if not in_list:
                 out.append("<ul>")
                 in_list = True
-            out.append("<li>" + inline(re.sub(r"^\s*[-*]\s+", "", line)) + "</li>")
+            out.append("<li>" + inline(line[m.end():]) + "</li>")
             continue
-        if not line.strip():
+        if not text:
             flush_para()
             flush_list()
             continue
-        para.append(line.strip())
+        para.append(text)
     flush_para()
     flush_list()
     if in_code:
@@ -4801,14 +4914,18 @@ def node_link(graph, nid):
     return f'<a class="node" href="{nid}.html">{nid}</a> {badge(n.status)} {html.escape(n.title)}'
 
 
+PAGE_START = ("<!doctype html><meta charset='utf-8'>"
+              "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+              "<title>")
+PAGE_BODY = (f"</title><style>{SITE_CSS}</style>{KATEX}<body>"
+             '<nav class="top"><a href="index.html">graph</a>'
+             '<a href="nodes.html">all nodes</a>'
+             '<a href="index.html#search">search</a></nav>')
+PAGE_END = "</body>"
+
+
 def page(title, body_html):
-    nav = ('<nav class="top"><a href="index.html">graph</a>'
-           '<a href="nodes.html">all nodes</a>'
-           '<a href="index.html#search">search</a></nav>')
-    return ("<!doctype html><meta charset='utf-8'>"
-            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-            f"<title>{html.escape(title)}</title>"
-            f"<style>{SITE_CSS}</style>{KATEX}<body>{nav}{body_html}</body>")
+    return PAGE_START + html.escape(title) + PAGE_BODY + body_html + PAGE_END
 
 
 INDEX_TMPL = r"""<!doctype html><meta charset="utf-8">
@@ -5027,19 +5144,53 @@ color:var(--mut2);font-size:10.5px;display:flex;gap:1.4em}
 <span><b>esc</b> close</span><span id="palcount"></span></div>
 </div>
 <aside id="panel"><button class="x" id="closepanel">&times;</button><div id="panelbody"></div></aside></main>
+<script type="application/json" id="graphdata">__DATA__</script>
 <script>
-const DATA=__DATA__;
+// The page carries each fact once; what the rest of this script reads --
+// which routes enter or need a claim, how a route draws -- is derived here.
+function unpack(d){
+ const routes={},links=[],junctions=[],dead=[];
+ for(const c of d.claims){
+  c.impact=c.impact||0;c.into=[];c.needs=[];
+  for(const k of ['refuted_by','refuters','kills'])c[k]=c[k]||[];
+ }
+ const id=i=>d.claims[i].id;
+ for(const r of d.routes){
+  const route=r.id,target=id(r.target),title=r.title;
+  d.claims[r.target].into.push(route);
+  for(const i of r.requires)d.claims[i].needs.push(route);
+  const requires=r.requires.map(id),killers=r.killers||[];
+  const failed=r.status==='INVALIDATED';
+  routes[route]={title,target,requires,dead:failed,killers,status:r.status,
+   touched:r.touched,blocked:(r.blocked||[]).map(id)};
+  if(requires.length===1)links.push({route,target,title,dead:failed,source:requires[0]});
+  else if(requires.length)junctions.push({route,target,title,dead:failed,requires});
+  else if(failed)dead.push({route,target,title,killers});
+ }
+ return Object.assign(d,{routes,links,junctions,dead});
+}
+const DATA=unpack(JSON.parse(document.getElementById('graphdata').textContent));
 const panel=document.getElementById('panel');
 const pbody=document.getElementById('panelbody');
-const esc=t=>{const d=document.createElement('i');d.textContent=t;return d.innerHTML};
+const ESC={'&':'&amp;','<':'&lt;','>':'&gt;'};
+const esc=t=>t==null?'':String(t).replace(/[&<>]/g,c=>ESC[c]);
 let panelLoad=0;
 const openPanel=()=>panel.classList.add('open');
 const closePanel=()=>{panelLoad++;panel.classList.remove('open')};
 document.getElementById('closepanel').onclick=closePanel;
 const DETAIL={},DETAIL_LOAD={};
+// CRC-32 of the id: the generator files statements by the same number.
+function shardOf(id,count){
+ let h=-1;
+ for(let i=0;i<id.length;i++){
+  h^=id.charCodeAt(i);
+  for(let k=0;k<8;k++)h=h&1?(h>>>1)^0xEDB88320:h>>>1;
+ }
+ return (~h>>>0)%count;
+}
 function detailFor(id){
  if(DETAIL[id])return Promise.resolve(DETAIL[id]);
- const key=/^[a-z0-9]/.test(id)?id[0]:'_';
+ const key=shardOf(id,DATA.shards);
  if(!DETAIL_LOAD[key])DETAIL_LOAD[key]=fetch('data/details-'+key+'.json')
   .then(r=>{if(!r.ok)throw new Error('detail unavailable');return r.json()})
   .then(rows=>{Object.assign(DETAIL,rows);return rows});
@@ -5056,17 +5207,39 @@ function frontierHome(){
   h+='</ul>';
  }
  h+='<h3 class="sec">Frontier</h3><ul class="fr">';
- for(const c of DATA.claims.filter(c=>c.frontier).sort((a,b)=>b.impact-a.impact))
-  h+=`<li data-id="${c.id}">${esc(c.title)}<br><span class="imp">${c.id} &middot; ${c.impact} live route(s)${c.lock?' &middot; claimed ('+esc(c.lock)+')':''}</span></li>`;
  h+='</ul>';
- const lib=DATA.claims.filter(c=>c.status==='ESTABLISHED').sort((a,b)=>a.title.localeCompare(b.title));
- h+=`<details><summary>Library &mdash; ${lib.length} established</summary><ul class="fr">`;
- for(const c of lib)h+=`<li data-id="${c.id}">${esc(c.title)}<br><span class="imp">${c.id}</span></li>`;
- h+='</ul></details>';
+ const holes=DATA.claims.filter(c=>c.frontier).sort((a,b)=>b.impact-a.impact);
+ const lib=DATA.claims.filter(c=>c.status==='ESTABLISHED');
+ h+=`<details><summary>Library &mdash; ${lib.length} established</summary><ul class="fr"></ul></details>`;
  pbody.innerHTML=h;
  pbody.querySelectorAll('li').forEach(li=>li.onclick=()=>selectById(li.dataset.id));
  if(window.cairnTypeset)cairnTypeset(pbody);
+ const lists=pbody.querySelectorAll('ul'),library=pbody.querySelector('details');
+ longList(lists[lists.length-2],holes,c=>`${esc(c.title)}<br><span class="imp">${c.id} &middot; ${c.impact} live route(s)${c.lock?' &middot; claimed ('+esc(c.lock)+')':''}</span>`);
+ library.ontoggle=()=>{library.ontoggle=null;
+  lib.sort((a,b)=>a.title.localeCompare(b.title));
+  longList(lists[lists.length-1],lib,c=>`${esc(c.title)}<br><span class="imp">${c.id}</span>`)};
  openPanel();
+}
+// A list of claims, a screenful or two at a time: ten thousand entries built
+// and typeset at once is seconds of a frozen page, for a list nobody scrolls.
+function longList(ul,claims,label){
+ let shown=0;
+ const more=()=>{
+  const first=ul.children.length;
+  ul.insertAdjacentHTML('beforeend',claims.slice(shown,shown+100)
+   .map(c=>`<li data-id="${c.id}">${label(c)}</li>`).join(''));
+  shown=Math.min(claims.length,shown+100);
+  Array.prototype.slice.call(ul.children,first).forEach(li=>{
+   li.onclick=()=>selectById(li.dataset.id);
+   if(window.cairnTypeset)cairnTypeset(li)});
+  if(shown===claims.length)return;
+  const li=document.createElement('li'),button=document.createElement('button');
+  button.textContent='show more ('+(claims.length-shown)+' remaining)';
+  button.onclick=()=>{li.remove();more()};
+  li.append(button);ul.append(li);
+ };
+ more();
 }
 document.getElementById('frontierbtn').onclick=frontierHome;
 let selectById=id=>{};
@@ -5626,19 +5799,25 @@ const _ends=l=>[l.source.id||l.source,l.target.id||l.target];
 // obstruction edges of every dead route sharing a killer came along too --
 // which is why unrelated red edges lit up.  An edge belongs to exactly one
 // route, so the set is exactly the edges of the routes that touch this node.
-function focusSet(d){
- const routes=new Set(),keep=new Set([d.id]),edges=new Set();
- if(d.type==='claim'){
-  for(const l of REAL){
-   const[a,b]=_ends(l);
-   if((a===d.id||b===d.id)&&l.route)routes.add(l.route);
-  }
- }else if(d.route)routes.add(d.route);
+let edgesAt=null,edgesOf=null;   // edges by endpoint and by route
+function indexEdges(){
+ edgesAt=new Map();edgesOf=new Map();
+ const file=(map,key,l)=>{const seen=map.get(key);if(seen)seen.push(l);else map.set(key,[l])};
  for(const l of REAL){
   const[a,b]=_ends(l);
-  const mine=(l.route&&routes.has(l.route))||a===d.id||b===d.id;
-  if(mine){edges.add(l);keep.add(a);keep.add(b)}
+  file(edgesAt,a,l);if(b!==a)file(edgesAt,b,l);
+  if(l.route)file(edgesOf,l.route,l);
  }
+}
+function focusSet(d){
+ if(!edgesAt)indexEdges();   // once: hovering must not read every edge
+ const routes=new Set(),keep=new Set([d.id]),edges=new Set();
+ const touching=edgesAt.get(d.id)||[];
+ if(d.type==='claim'){for(const l of touching)if(l.route)routes.add(l.route)}
+ else if(d.route)routes.add(d.route);
+ const add=l=>{edges.add(l);for(const id of _ends(l))keep.add(id)};
+ touching.forEach(add);
+ for(const rid of routes)(edgesOf.get(rid)||[]).forEach(add);
  return {keep,edges};
 }
 function highlight(d){
@@ -5744,14 +5923,16 @@ function sameSet(a,b){
 function counterfactual(id){
  let prevInv=new Set(),prevRef=new Set(),seen=new Set(['|']);
  for(let step=0;step<64;step++){
-  const est=new Set([id]);for(const x of prevRef)est.delete(x);
-  let changed=true;
-  while(changed){changed=false;
-   for(const [rid,r] of routeEntries){
-    if(prevInv.has(rid)||prevRef.has(r.target)||est.has(r.target))continue;
-    if(r.requires.every(q=>est.has(q))){est.add(r.target);changed=true}
-   }
-  }
+  // Forward chaining: a route fires when its last missing premise arrives.
+  const est=new Set(prevRef.has(id)?[]:[id]),missing=new Map(),queue=[...est];
+  const fire=(rid,r)=>{
+   if(prevInv.has(rid)||prevRef.has(r.target)||est.has(r.target))return;
+   est.add(r.target);queue.push(r.target)};
+  for(const [rid,r] of routeEntries)if(!r.requires.length)fire(rid,r);
+  for(let i=0;i<queue.length;i++)for(const rid of claimById[queue[i]].needs){
+   const r=DATA.routes[rid];
+   const left=(missing.has(rid)?missing.get(rid):r.requires.length)-1;
+   missing.set(rid,left);if(!left)fire(rid,r)}
   const ref=new Set();
   for(const c of DATA.claims)if((c.refuters||[]).some(q=>est.has(q)))ref.add(c.id);
   const inv=new Set();
@@ -6141,12 +6322,30 @@ __SEARCH_JS__
 """
 
 
+_ID_TOKEN = re.compile(r"[a-z0-9][a-z0-9-]{1,63}")
+
+
 def autolink(html_str, ids):
     """Hyperlink every mention of a known node id in already-rendered HTML."""
-    pat = re.compile(r"[a-z0-9][a-z0-9-]{1,63}")
-    parts = re.split(r"(<[^>]+>)", html_str)
-    out, in_a, in_math = [], 0, False
-    for part in parts:
+    known = {t for t in set(_ID_TOKEN.findall(html_str)) if t in ids}
+    return _autolink_known(html_str, known) if known else html_str
+
+
+def _autolink_known(html_str, known):
+    """autolink, given exactly which of the text's tokens are node ids."""
+    # Anchors and typeset formulas never span lines of generated HTML, so a
+    # line naming no node can be left alone without being looked into.
+    return "\n".join(
+        _autolink_line(line, known) if any(k in line for k in known) else line
+        for line in html_str.split("\n"))
+
+
+def _autolink_line(line, known):
+    parts = _TAG.split(line)
+    in_a, in_math = 0, False
+    link = lambda m: (f'<a href="{m.group(0)}.html">{m.group(0)}</a>'
+                      if m.group(0) in known else m.group(0))
+    for i, part in enumerate(parts):
         if part.startswith("<"):
             if part.startswith("<a"):
                 in_a += 1
@@ -6156,16 +6355,10 @@ def autolink(html_str, ids):
                 in_math = True
             elif part.startswith("</div") and in_math:
                 in_math = False
-            out.append(part)
-            continue
         # an anchor inside a formula would split the text node KaTeX needs
-        if in_a or in_math:
-            out.append(part)
-            continue
-        out.append(pat.sub(
-            lambda m: (f'<a href="{m.group(0)}.html">{m.group(0)}</a>'
-                       if m.group(0) in ids else m.group(0)), part))
-    return "".join(out)
+        elif not in_a and not in_math and any(k in part for k in known):
+            parts[i] = _ID_TOKEN.sub(link, part)
+    return "".join(parts)
 
 
 def goal_depths(graph):
@@ -6228,8 +6421,7 @@ def artifact_links(paths, root, ref):
             # old site rendered each one a second time as a generic source
             # page, doubling a large graph's page count and markdown work.
             out.append((p, os.path.basename(p)[:-3] + ".html"))
-        elif _repo_has(p):
-            REFERENCED_FILES.add(p)
+        elif _probe_file(p):
             out.append((p, file_page_name(p)))
         else:
             out.append((p, f"{root}/blob/{ref}/{p}" if root else None))
@@ -6261,44 +6453,489 @@ def source_link(web, ref, path):
             f'rel="noopener">{mark}<span>View source on {name}</span></a>')
 
 
-def write_file_pages(ids, web, ref, tex_cache):
+# ---- building only what changed --------------------------------------------
+#
+# A page is a function of its text, of which words in that text are node ids,
+# of which files it mentions exist, of the heading above it (title, statuses,
+# relations, artifacts), and of this program.  The build records exactly those
+# inputs per page in .cairn/cache/site.json and renders a page only when one
+# of them differs, or when the file on disk is not the one that was written.
+# The record holds digests, never HTML: the site itself is the HTML cache.
+#
+# Rendering is split into jobs that share nothing and report everything they
+# depended on, so whether they run here or in worker processes, and in which
+# order they finish, cannot reach the output.
+
+SITE_STATE_FORMAT = 1
+# fields of one page's record
+P_HEAD, P_TEXT, P_SIZE, P_SIG, P_WORDS, P_FILES, P_ABSENT = range(7)
+I_CURRENT = 6     # in a render job's item: the page needs no writing
+
+# Words the renderer itself can put into a page: a page's record names the
+# others it generated, and an id equal to one of THESE re-renders everything.
+_MARKUP_WORDS = frozenset(_ID_TOKEN.findall(" ".join([
+    *TEX_UNICODE.values(), *GREEK_WORDS.values(), *OP_WORDS.values(),
+    *(t for _, t in ASCII_OPS),
+    r"\mathrm \text \bar amp lt gt quot x27 h1 h2 h3 h4 h5 ul li em pre code "
+    "strong span div class tex texd data-src mathblock href html fileref "
+    "target blank rel noopener"])))
+
+
+def _digest(data):
+    import hashlib
+    if isinstance(data, str):
+        data = data.encode("utf-8", "surrogatepass")
+    return hashlib.blake2b(data, digest_size=12).hexdigest()
+
+
+def _file_sig(st):
+    return [st.st_mtime_ns, st.st_size, st.st_ino]
+
+
+def _publish(path, text):
+    """Put `text` at `path` and return the file's identity.
+
+    A reader or a second build sees the old file or the new one, never part
+    of one; and a file that already says this is left alone, so its timestamp
+    keeps meaning "last changed" to whatever syncs or serves the site.  The
+    identity is taken before the rename: afterwards the path may already
+    belong to somebody else's build."""
+    data = text.encode("utf-8")
+    try:
+        with open(path, "rb") as f:
+            st = os.fstat(f.fileno())
+            if st.st_size == len(data) and f.read() == data:
+                return _file_sig(st)
+    except OSError:
+        pass
+    tmp = os.path.join(os.path.dirname(path), f".{os.urandom(8).hex()}.tmp")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        sig = _file_sig(os.stat(tmp))
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return sig
+
+
+def _published_text(path, size, sig):
+    """The rendered text at the end of a page this site already holds."""
+    try:
+        with open(path, "rb") as f:
+            if _file_sig(os.fstat(f.fileno())) != sig:
+                return None
+            f.seek(-size - len(PAGE_END), os.SEEK_END)
+            return f.read(size).decode("utf-8")
+    except (OSError, ValueError):
+        return None
+
+
+_TEX_CACHE = {}
+
+
+def _render_text(text, ids):
+    """(html, words): a rendered body, and the id-shaped words in the HTML
+    that are neither in the text nor in _MARKUP_WORDS -- `n - 1` typesets as
+    `n-1`, and a node of that name would be linked there."""
+    if len(_TEX_CACHE) > 200_000:
+        _TEX_CACHE.clear()
+    out = md_to_html(text, ids, _TEX_CACHE)
+    words = set(_ID_TOKEN.findall(out))
+    known = words & ids
+    if known:
+        out = _autolink_known(out, known)
+    words -= _MARKUP_WORDS
+    words.difference_update(_ID_TOKEN.findall(text))
+    return out, " ".join(sorted(words))
+
+
+def _render_source(text):
+    return '<pre class="src">' + "\n".join(
+        f'<span class="ln" id="L{k}">{k}</span>'
+        + linkify_prose(html.escape(ln, quote=False))
+        for k, ln in enumerate(text.split("\n"), 1)) + "</pre>"
+
+
+def _render_site_job(job, ids):
+    """Bring one job's pages, and the data shards made of them, up to date.
+
+    An item is [file, title, head, text, verbatim, (size, sig) of a page that
+    already ends in this text's HTML or None, whether that page is itself
+    current, JSON before the HTML in the shard, JSON after it].  Returns, per
+    item, None for a page left alone or [size, sig, dependencies or None if
+    they were not derived again], and each shard's identity.  job["shards"]
+    lists [n, file, digest of its inputs]: the items since the last one, up to
+    the n-th, make up `file`."""
+    rows, shards, shard = [], [], []
+    ends = {end: name for end, name, _ in job["shards"]}
+    for name, title, head, text, verbatim, have, current, before, after in job["items"]:
+        path, deps = os.path.join(SITE_DIR, name), None
+        body = _published_text(path, *have) if have else None
+        if body is None:
+            current = False
+            FILE_PROBES.clear()
+            if verbatim:
+                body, words = _render_source(text), None
+            else:
+                body, words = _render_text(text, ids)
+            probed = sorted(FILE_PROBES.items())
+            deps = [words, [p for p, has in probed if has],
+                    [p for p, has in probed if not has]]
+        if before is not None:
+            shard.append(before + json.dumps(body) + after)
+        rows.append(None if current else [
+            len(body.encode("utf-8")),
+            _publish(path, page(title, head + body)), deps])
+        if len(rows) in ends:
+            shards.append(_publish(os.path.join(SITE_DIR, ends[len(rows)]),
+                                   "{" + ",".join(shard) + "}"))
+            shard = []
+    return {"rows": rows, "shards": shards}
+
+
+# The worker is this file, run as source from wherever it is and whatever it
+# is called.  Not multiprocessing: that differs by platform and Python version
+# (fork, spawn, forkserver), re-imports the main program, and needs semaphores
+# that sandboxes withhold.
+_WORKER_BOOT = """import sys
+with open(sys.argv[1], "rb") as f: code = compile(f.read(), sys.argv[1], "exec")
+module = {"__name__": "cairn_site_worker", "__file__": sys.argv[1]}
+exec(code, module)
+module["_site_worker"]()"""
+
+
+def _site_worker():
+    """Render jobs from stdin until it closes; one JSON line in, one out."""
+    global REPO, SITE_DIR
+    config = json.loads(sys.stdin.buffer.readline())
+    REPO, SITE_DIR = config["repo"], config["site"]
+    ids = set(config["ids"].split())
+    for line in sys.stdin.buffer:
+        out = json.dumps(_render_site_job(json.loads(line), ids))
+        sys.stdout.buffer.write(out.encode("ascii") + b"\n")
+        sys.stdout.buffer.flush()
+
+
+def site_workers(size):
+    """How many processes should render `size` characters of text.
+
+    $CAIRN_JOBS decides if set (1: render in this process).  Otherwise a
+    share of the cores that are idle right now: the machine usually belongs
+    to a crowd of agents, and a site build is never the urgent thing on it."""
+    try:
+        return max(1, int(os.environ["CAIRN_JOBS"]))
+    except (KeyError, ValueError):
+        pass
+    try:
+        cores = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cores = os.cpu_count() or 1
+    try:
+        idle = cores - os.getloadavg()[0]
+    except (AttributeError, OSError):
+        idle = cores
+    # a worker costs a fifth of a second to start and renders megabytes in one
+    return int(min(6, max(2, idle / 2), cores, 1 + size // 3_000_000))
+
+
+class _SiteRenderer:
+    """Runs render jobs, in worker processes when there is enough to do.
+
+    Workers only ever make it faster: a job whose worker cannot start, dies
+    or answers nonsense is done here instead, so a real rendering error is
+    raised by the caller's process as it always was."""
+
+    def __init__(self, ids):
+        self.ids = ids
+        self.workers = []
+
+    def start(self, count):
+        program = globals().get("__file__")
+        if count < 2 or self.workers or not program or not sys.executable:
+            return
+        config = json.dumps({"repo": os.path.abspath(REPO),
+                             "site": os.path.abspath(SITE_DIR),
+                             "ids": " ".join(self.ids)}).encode("ascii") + b"\n"
+        try:
+            for _ in range(count):
+                self.workers.append(subprocess.Popen(
+                    [sys.executable, "-I", "-S", "-c", _WORKER_BOOT,
+                     os.path.abspath(program)],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL))
+        except OSError:
+            pass
+        for worker in list(self.workers):
+            self._send(worker, config)
+
+    def _send(self, worker, line):
+        try:
+            worker.stdin.write(line)
+            worker.stdin.flush()
+            return True
+        except OSError:
+            self._drop(worker)
+            return False
+
+    def _drop(self, worker):
+        self.workers.remove(worker)
+        worker.kill()
+        for pipe in (worker.stdin, worker.stdout):
+            try:
+                pipe.close()
+            except OSError:
+                pass
+        worker.wait()
+
+    def close(self):
+        for worker in list(self.workers):
+            self._drop(worker)
+
+    def run(self, jobs):
+        """Yield (job, result) for every job, in whatever order they finish.
+        `jobs` is drawn from only as there is somebody free to take one."""
+        import selectors
+        jobs = iter(jobs)
+        with selectors.DefaultSelector() as busy:
+            def feed(worker):
+                for job in jobs:
+                    if self._send(worker, json.dumps(job).encode("ascii") + b"\n"):
+                        busy.register(worker.stdout, selectors.EVENT_READ,
+                                      (worker, job))
+                        return None
+                    return job   # its worker is gone, the job is still to do
+                return None
+
+            orphans = [feed(worker) for worker in list(self.workers)]
+            while busy.get_map():
+                for key, _ in busy.select():
+                    worker, job = key.data
+                    busy.unregister(key.fileobj)
+                    try:
+                        result = json.loads(worker.stdout.readline())
+                        if (len(result["rows"]) != len(job["items"]) or
+                                len(result["shards"]) != len(job["shards"])):
+                            raise ValueError("not an answer to this job")
+                    except (OSError, ValueError, TypeError, LookupError):
+                        self._drop(worker)
+                        orphans.append(job)
+                        continue
+                    orphans.append(feed(worker))
+                    yield job, result
+        for job in filter(None, orphans):
+            yield job, _render_site_job(job, self.ids)
+        for job in jobs:
+            yield job, _render_site_job(job, self.ids)
+
+
+def _generator_id():
+    """Digest of everything that shapes a page without being in the graph."""
+    try:
+        with open(__file__, "rb") as f:
+            program = _digest(f.read())
+    except (OSError, NameError):
+        program = __version__
+    return _digest(repr((SITE_STATE_FORMAT, sys.version, program)))
+
+
+def _site_state_path():
+    return os.path.join(CACHE_DIR, "site.json")
+
+
+def _read_site_state(generator):
+    """What the last build recorded; empty if that is unusable for any reason.
+    The first line is a digest of the rest, so damage reads as absence."""
+    try:
+        with open(_site_state_path(), encoding="utf-8") as f:
+            digest, text = f.readline().strip(), f.read()
+        if digest == _digest(text):
+            state = json.loads(text)
+            if state["generator"] == generator:
+                return state
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return {"generator": generator, "ids": "", "pages": {}, "shards": {}}
+
+
+def _write_site_state(state):
+    text = json.dumps(state, separators=(",", ":"))
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        _publish(_site_state_path(), _digest(text) + "\n" + text)
+    except OSError:
+        pass   # only the next build's speed depends on it
+
+
+class _SiteBuild:
+    """One run of the generator: decides what is stale, has it rendered, and
+    collects the record the next run will compare against."""
+
+    def __init__(self, ids):
+        _REPO_HAS.clear()
+        FILE_PROBES.clear()
+        self.ids = ids
+        self.old = _read_site_state(_generator_id())
+        self.new = {"generator": self.old["generator"],
+                    "ids": " ".join(ids), "pages": {}, "shards": {}}
+        self.moved = ids ^ set(self.old["ids"].split())
+        if self.moved & _MARKUP_WORDS:
+            self.old["pages"] = {}
+        self.files = {}       # site-relative name -> identity, as found
+        for sub_dir in ("", "data/"):
+            with os.scandir(os.path.join(SITE_DIR, sub_dir)) as scan:
+                for entry in scan:
+                    try:
+                        st = entry.stat()
+                        if (entry.name.startswith(".") and entry.name.endswith(".tmp")
+                                and st.st_mtime < time.time() - 3600):
+                            os.unlink(entry.path)   # a killed build's
+                        else:
+                            self.files[sub_dir + entry.name] = _file_sig(st)
+                    except OSError:
+                        pass   # another build is at work here too
+        self.renderer = _SiteRenderer(ids)
+
+    def _text_current(self, row, text, digest):
+        """Would this text render to the HTML it rendered to last time?"""
+        if row[P_TEXT] != digest:
+            return False
+        if (not all(map(_file_there, row[P_FILES]))
+                or any(map(_file_there, row[P_ABSENT]))):
+            return False
+        moved = self.moved
+        if not moved or row[P_WORDS] is None:
+            return True
+        if not moved.isdisjoint(row[P_WORDS].split()):
+            return False
+        # a word of the text can only be an id that occurs in the text
+        if len(moved) <= 40:
+            return not any(nid in text for nid in moved)
+        return moved.isdisjoint(_ID_TOKEN.findall(text))
+
+    def item(self, name, title, head, text, verbatim=False,
+             before=None, after=None):
+        """(job item, its digests, characters it would take to render)"""
+        digests = [_digest(title + "\0" + head), _digest(text)]
+        row = self.old["pages"].get(name)
+        have, current = None, False
+        if row and self._text_current(row, text, digests[1]):
+            on_disk = self.files.get(name)
+            if on_disk == row[P_SIG]:
+                have = [row[P_SIZE], row[P_SIG]]
+                current = row[P_HEAD] == digests[0]
+        return ([name, title, head, text, verbatim, have, current, before, after],
+                digests, 0 if have else len(text))
+
+    def shard_current(self, name, digest):
+        """Is this data file already the one these inputs make?  Then keep it."""
+        old = self.old["shards"].get(name)
+        if not old or old != [digest, self.files.get(name)]:
+            return False
+        self.new["shards"][name] = old
+        return True
+
+    def sweep(self):
+        """Remove data files of an earlier layout or a larger graph."""
+        for name in self.files:
+            if (name.startswith(("data/details-", "data/search"))
+                    and name.endswith(".json") and name not in self.new["shards"]):
+                try:
+                    os.unlink(os.path.join(SITE_DIR, name))
+                except OSError:
+                    pass
+
+    def keep(self, name):
+        row = self.new["pages"][name] = self.old["pages"][name]
+        return row
+
+    def render(self, jobs):
+        """Run the jobs, yielding the record of every page as it is current
+        again."""
+        for job, result in self.renderer.run(jobs):
+            for (_, name, digest), sig in zip(job["shards"], result["shards"]):
+                self.new["shards"][name] = [digest, sig]
+            for item, digests, row in zip(job["items"], job["digests"],
+                                          result["rows"]):
+                name = item[0]
+                if row is None:
+                    yield self.keep(name)
+                    continue
+                size, sig, deps = row
+                if deps is None:
+                    deps = self.old["pages"][name][P_WORDS:]
+                self.new["pages"][name] = [*digests, size, sig, *deps]
+                yield self.new["pages"][name]
+
+
+def write_file_pages(build, web, ref, referenced):
     """Render every referenced repository file as a page on this site.
 
     Markdown is rendered, so a note reached from a claim gets the same typeset
     mathematics as the claim did; everything else is shown verbatim with a
     line anchor per line, so a `file.ext:123` mention can land on the line."""
     written, seen = 0, set()
-    while True:
-        todo = sorted(REFERENCED_FILES - seen)
-        if not todo:
-            break
+    referenced = set(referenced)
+
+    def stale_pages(todo, names, late):
+        """Jobs for this round's pages that need work; the rest are kept."""
+        nonlocal written
+        items, digests, size = [], [], 0
         for path in todo:
             seen.add(path)
             if written >= FILE_PAGE_CAP:
                 continue
-            full = os.path.join(REPO, path)
             try:
-                with open(full, encoding="utf-8", errors="replace") as fh:
+                with open(os.path.join(REPO, path), encoding="utf-8",
+                          errors="replace") as fh:
                     text = fh.read()
             except OSError:
                 continue
-            src = source_link(web, ref, path)
-            head = (f"<h1><span class='node'>file</span>{html.escape(path)}</h1>"
-                    f"<p class='muted'>{src}</p>")
-            if path.lower().endswith(".md"):
-                body = text.split("---", 2)[-1] if text.startswith("---") else text
-                rendered = autolink(md_to_html(body, ids, tex_cache), ids)
-            else:
-                rows = []
-                for k, ln in enumerate(text.split("\n"), 1):
-                    rows.append(f'<span class="ln" id="L{k}">{k}</span>'
-                                + linkify_prose(html.escape(ln, quote=False)))
-                rendered = '<pre class="src">' + "\n".join(rows) + "</pre>"
-            with open(os.path.join(SITE_DIR, file_page_name(path)), "w",
-                      encoding="utf-8") as fh:
-                fh.write(page(path, head + rendered))
             written += 1
-    dropped = len(REFERENCED_FILES) - written
+            head = (f"<h1><span class='node'>file</span>{html.escape(path)}</h1>"
+                    f"<p class='muted'>{source_link(web, ref, path)}</p>")
+            verbatim = not path.lower().endswith(".md")
+            if not verbatim and text.startswith("---"):
+                text = text.split("---", 2)[-1]
+            name = file_page_name(path)
+            item, digest, cost = build.item(name, path, head, text, verbatim)
+            if name in names:   # two paths, one page: the later path has it
+                late.append((item, digest))
+                continue
+            names.add(name)
+            if item[I_CURRENT]:
+                referenced.update(build.keep(name)[P_FILES])
+                continue
+            items.append(item)
+            digests.append(digest)
+            size += cost
+            if size > 400_000 or len(items) >= 100:
+                yield {"items": items, "digests": digests, "shards": []}
+                items, digests, size = [], [], 0
+        if items:
+            yield {"items": items, "digests": digests, "shards": []}
+
+    while True:
+        todo = sorted(referenced - seen)
+        if not todo:
+            break
+        late = []
+        unseen = [os.path.join(REPO, path) for path in todo
+                  if file_page_name(path) not in build.old["pages"]]
+        build.renderer.start(site_workers(
+            sum(os.path.getsize(path) for path in unseen if os.path.isfile(path))))
+        for row in build.render(stale_pages(todo, set(), late)):
+            referenced.update(row[P_FILES])
+        if late:
+            for row in build.render([{"items": [item for item, _ in late],
+                                      "digests": [digest for _, digest in late],
+                                      "shards": []}]):
+                referenced.update(row[P_FILES])
+    dropped = len(referenced) - written
     if dropped > 0:
         print(f"note: {dropped} referenced file(s) not published "
               f"(cap {FILE_PAGE_CAP} or unreadable); those links fall back "
@@ -6306,125 +6943,44 @@ def write_file_pages(ids, web, ref, tex_cache):
     return written
 
 
-def generate_site(graph, locks):
-    os.makedirs(SITE_DIR, exist_ok=True)
-    REFERENCED_FILES.clear()
-    web, ref = _web_root(), _web_ref()
-    # index = the graph, full viewport
-    idset = set(graph.nodes)
-    rendered_bodies = {}
-    tex_cache = {}
 
-    def render_body(body):
-        if body not in rendered_bodies:
-            rendered_bodies[body] = autolink(
-                md_to_html(body, idset, tex_cache), idset)
-        return rendered_bodies[body]
 
-    depths = goal_depths(graph)
-    data = {"claims": [], "links": [], "junctions": [], "dead": [], "affinity": [],
-            "routes": {}, "maxDepth": max(depths.values(), default=0)}
-    details = {}
-    search_rows = []
-    display_frontier = set(actionable_frontier(graph))
-    for cid, c in graph.claims.items():
-        data["claims"].append({
-            "id": cid, "status": c.status, "root": bool(c.meta.get("root")),
-            "goal": bool(c.meta.get("goal")),
-            "title": c.title, "impact": graph.claim_impact.get(cid, 0),
-            "frontier": cid in display_frontier,
-            "depth": depths.get(cid),
-            "lock": fmt_remaining(locks[cid]) if cid in locks else None,
-            "via": graph.provenance.get(cid),
-            "refuted_by": graph.refuted_by.get(cid, []),
-            "refuters": c.get_list("refuted_by"),
-            "into": graph.routes_into.get(cid, []),
-            "needs": graph.required_by.get(cid, []),
-            "kills": [r for r in c.get_list("invalidates") if r in graph.routes]})
-        details[cid] = {
-            "html": render_body(c.body),
-            "arts": artifact_links(c.get_list("artifacts"), web, ref),
-        }
-        search_rows.append({
-            "id": cid, "kind": "claim", "status": c.status,
-            "goal": bool(c.meta.get("goal")), "title": c.title,
-            "text": re.sub(r"\s+", " ", c.body).strip(),
-        })
-    touched = recent_touch_stamps(graph)
-    for rid, r in graph.routes.items():
-        tgt = r.meta.get("target")
-        if tgt not in graph.claims:
-            continue
-        reqs = [q for q in r.get_list("requires") if q in graph.claims]
-        dead = r.status == "INVALIDATED"
-        killers = graph.invalidated_by.get(rid, [])
-        # every route is panel-renderable by id, whether it draws as an edge,
-        # a junction or a stub
-        data["routes"][rid] = {
-            "title": r.title, "target": tgt, "requires": reqs, "dead": dead,
-            "killers": killers, "status": r.status,
-            "touched": touched.get(rid),
-            "blocked": list(getattr(r, "blocked_on", []) or [])}
-        details[rid] = {
-            "reasons": list(r.status_reasons),
-            "arts": artifact_links(r.get_list("artifacts"), web, ref),
-            "html": render_body(r.body),
-        }
-        search_rows.append({
-            "id": rid, "kind": "route", "status": r.status,
-            "goal": False, "title": r.title,
-            "text": re.sub(r"\s+", " ", r.body).strip(),
-        })
-        if not reqs:
-            if dead:
-                data["dead"].append({"route": rid, "target": tgt,
-                                     "title": r.title, "killers": killers})
-            continue  # live direct proofs render as the claim's fill
-        rec = {"route": rid, "target": tgt, "title": r.title, "dead": dead}
-        if len(reqs) == 1:
-            data["links"].append({**rec, "source": reqs[0]})
-        else:
-            data["junctions"].append({**rec, "requires": reqs})
-    # semantic affinity: TF-IDF cosine over statements -> invisible
-    # attraction links, so conceptually close claims sit close on screen
-    data["affinity"] = semantic_affinity(
-        semantic_vectors(graph.claims, titles_only=True), threshold=0.45)
-    est = sum(1 for c in graph.claims.values() if c.status == "ESTABLISHED")
-    ref = sum(1 for c in graph.claims.values() if c.status == "REFUTED")
-    stats = (f"{len(graph.claims)} claims · {est} established · {ref} refuted · "
-             f"{len(graph.routes)} routes · {len(display_frontier)} frontier holes")
-    idx = (INDEX_TMPL.replace("__KATEX__", KATEX)
-                     .replace("__PALETTE__", PALETTE)
-                     .replace("__SANS__", SANS).replace("__MONO__", MONO)
-                     .replace("__SEARCH_JS__", SEARCH_JS)
-                     .replace("__DATA__", json.dumps(
-                         data, separators=(",", ":")).replace("</", "<\\/"))
-                     .replace("__STATS__", html.escape(stats))
-                     .replace("__TITLE__", html.escape(SITE_TITLE)))
-    with open(os.path.join(SITE_DIR, "index.html"), "w", encoding="utf-8") as f:
-        f.write(idx)
-    data_dir = os.path.join(SITE_DIR, "data")
-    os.makedirs(data_dir, exist_ok=True)
-    shards = {}
-    for nid, detail in details.items():
-        key = nid[0] if nid and nid[0].isalnum() else "_"
-        shards.setdefault(key, {})[nid] = detail
-    for key, shard in shards.items():
-        with open(os.path.join(data_dir, f"details-{key}.json"), "w",
-                  encoding="utf-8") as f:
-            json.dump(shard, f, separators=(",", ":"))
-    with open(os.path.join(data_dir, "search.json"), "w", encoding="utf-8") as f:
-        json.dump(search_rows, f, separators=(",", ":"))
-    # secondary: plain listing
-    B = ["<h1>All nodes</h1>",
-         "<table><tr><th>id</th><th>kind</th><th>status</th><th>title</th></tr>"]
-    for nid, n in sorted(graph.nodes.items()):
-        B.append(f"<tr><td class='art'><a href='{nid}.html'>{nid}</a></td>"
-                 f"<td>{n.kind}</td><td>{badge(n.status)}</td>"
-                 f"<td><a href='{nid}.html'>{html.escape(n.title)}</a></td></tr>")
-    B.append("</table>")
-    with open(os.path.join(SITE_DIR, "nodes.html"), "w", encoding="utf-8") as f:
-        f.write(page(f"{SITE_TITLE} — all nodes", "\n".join(B)))
+def data_shards(count):
+    """(statement shards, search shards) for a graph of this many nodes.
+
+    An id's shard is its CRC-32 modulo the count, not its first letter: ids
+    share prefixes, and one letter's shard was tens of megabytes to open one
+    panel.  Powers of two, so a shard holds 16-32 statements at any size and
+    the files move only when the graph doubles."""
+    shards = 1
+    while shards * 32 < count:
+        shards *= 2
+    return shards, max(1, shards // 16)
+
+
+def _shard_of(nid, count):
+    import zlib
+    return zlib.crc32(nid.encode("utf-8")) % count
+
+
+def _node_heads(graph, locks, web, ref):
+    """(id, page heading, artifacts) for every node: all of a node's page
+    above its rendered statement."""
+    links = {}
+
+    def related(nid):
+        link = links.get(nid)
+        if link is None:
+            link = links[nid] = node_link(graph, nid)
+        return link
+
+    def rel(title_, ids):
+        ids = [i for i in ids if i in graph.nodes]
+        if ids:
+            B.append(f"<h2>{title_}</h2><ul class='rel'>")
+            B.extend(f"<li>{related(i)}</li>" for i in ids)
+            B.append("</ul>")
+
     for nid, n in graph.nodes.items():
         goalmark = (f'<span class="badge" style="background:{GOAL_COLOR}">GOAL</span> '
                     if n.meta.get("goal") else "")
@@ -6442,13 +6998,6 @@ def generate_site(graph, locks):
         lock = locks.get(nid)
         if lock:
             B.append(f"<p>🔒 claimed ({fmt_remaining(lock)})</p>")
-        def rel(title_, ids):
-            ids = [i for i in ids if i in graph.nodes]
-            if ids:
-                B.append(f"<h2>{title_}</h2><ul class='rel'>")
-                B.extend(f"<li>{node_link(graph, i)}</li>" for i in ids)
-                B.append("</ul>")
-
         if n.kind == "claim":
             rel("Routes into this claim", graph.routes_into.get(nid, []))
             rel("Needed by routes", graph.required_by.get(nid, []))
@@ -6458,7 +7007,7 @@ def generate_site(graph, locks):
             if df:
                 B.append("<h2>Distinct from</h2><ul class='rel'>")
                 for k, why in df.items():
-                    B.append(f"<li>{node_link(graph, k)}<br>"
+                    B.append(f"<li>{related(k)}<br>"
                              f"<span class='muted'>{html.escape(str(why))}</span></li>")
                 B.append("</ul>")
         else:
@@ -6474,13 +7023,179 @@ def generate_site(graph, locks):
                          f"target='_blank' rel='noopener'>{lab}</a></li>"
                          if href else f"<li class='art'>{lab}</li>")
             B.append("</ul>")
-        B.append("<h2>Statement</h2>")
-        B.append(render_body(n.body) if n.body
-                 else "<p class='muted'>(no body)</p>")
-        with open(os.path.join(SITE_DIR, f"{nid}.html"), "w", encoding="utf-8") as f:
-            f.write(page(f"{nid}", "\n".join(B)))
-    write_file_pages(idset, web, ref, tex_cache)
+        B.append("<h2>Statement</h2>\n" if n.body
+                 else "<h2>Statement</h2>\n<p class='muted'>(no body)</p>")
+        yield nid, "\n".join(B), arts
+
+
+def write_node_pages(build, graph, locks, web, ref):
+    """Write every node's page and the data shards the graph page fetches
+    statements from.  Returns the repository files those pages link to."""
+    FILE_PROBES.clear()
+    details, texts = data_shards(len(graph.nodes))
+    items, sizes, inputs, reachable = {}, {}, {}, set()
+    dumps = json.JSONEncoder(separators=(",", ":")).encode
+    for nid, head, arts in _node_heads(graph, locks, web, ref):
+        n = graph.nodes[nid]
+        if n.kind == "claim":
+            before, after = f'{dumps(nid)}:{{"html":', f',"arts":{dumps(arts)}}}'
+        elif n.meta.get("target") in graph.claims:
+            before, after = (f'{dumps(nid)}:{{"reasons":{dumps(list(n.status_reasons))},'
+                             f'"arts":{dumps(arts)},"html":', "}")
+        else:
+            before = after = None   # nothing on the graph page opens it
+        item, digests, sizes[nid] = build.item(
+            f"{nid}.html", nid, head, n.body, False, before, after)
+        items[nid] = item, digests
+        if before is not None:
+            reachable.add(nid)
+            inputs[nid] = f"{before}{digests[P_TEXT]}{after}"
+    referenced = {path for path, has in FILE_PROBES.items() if has}
+    shards, corpus = {}, {}
+    for nid in (*graph.claims, *graph.routes):
+        key = _shard_of(nid, details) if nid in reachable else None
+        shards.setdefault(key, []).append(nid)
+        if key is not None:
+            corpus.setdefault(key % texts, []).append(nid)
+    _write_search_shards(build, graph, corpus,
+                         {nid: items[nid][1][P_TEXT] for nid in items})
+    jobs, job, size = [], None, 0
+    for key in sorted(shards, key=lambda k: -1 if k is None else k):
+        members = shards[key]
+        name = None if key is None else f"data/details-{key}.json"
+        digest = name and _digest("\n".join(inputs[nid] for nid in members))
+        if all(items[nid][0][I_CURRENT] for nid in members) and (
+                not name or build.shard_current(name, digest)):
+            for nid in members:
+                referenced.update(build.keep(f"{nid}.html")[P_FILES])
+            continue
+        # jobs of a few tenths of a second: long enough to be worth handing
+        # over, short enough that no worker is left with a big one at the end
+        if job is None or size > 200_000:
+            job, size = {"items": [], "digests": [], "shards": []}, 0
+            jobs.append(job)
+        for nid in members:
+            job["items"].append(items[nid][0])
+            job["digests"].append(items[nid][1])
+            size += sizes[nid]
+        if name:
+            job["shards"].append([len(job["items"]), name, digest])
+    build.renderer.start(site_workers(sum(sizes[item[1]] for job in jobs
+                                          for item in job["items"])))
+    for row in build.render(jobs):
+        referenced.update(row[P_FILES])
+    return referenced
+
+
+def _write_search_shards(build, graph, corpus, digests):
+    """The statements as the palette searches them: {id: text} per shard."""
+    for key, members in corpus.items():
+        name = f"data/search-{key}.json"
+        digest = _digest(" ".join(f"{nid} {digests[nid]}" for nid in members))
+        if build.shard_current(name, digest):
+            continue
+        build.new["shards"][name] = [digest, _publish(
+            os.path.join(SITE_DIR, name), json.dumps(
+                {nid: " ".join(graph.nodes[nid].body.split()) for nid in members},
+                separators=(",", ":")))]
+
+
+def generate_site(graph, locks):
+    os.makedirs(os.path.join(SITE_DIR, "data"), exist_ok=True)
+    web, ref = _web_root(), _web_ref()
+    prefetch = globals().get("prefetch_bodies")
+    if prefetch:
+        prefetch(graph.nodes)
+    build = _SiteBuild(set(graph.nodes))
+    try:
+        _write_index(build, graph, locks)
+        referenced = write_node_pages(build, graph, locks, web, ref)
+        write_file_pages(build, web, ref, referenced)
+        build.sweep()
+    finally:
+        build.renderer.close()
+    if build.new != build.old:
+        _write_site_state(build.new)
     return SITE_DIR
+
+
+def _write_index(build, graph, locks):
+    """index.html, the graph at full viewport, and nodes.html, the listing."""
+    depths = goal_depths(graph)
+    details, texts = data_shards(len(graph.nodes))
+    data = {"claims": [], "routes": [], "affinity": [], "shards": details,
+            "texts": texts, "maxDepth": max(depths.values(), default=0)}
+    display_frontier = set(actionable_frontier(graph))
+    number = {}     # claims refer to each other by position: ids are long
+
+    def told(record, **optional):
+        """The record with those optional fields that say something; the
+        page's unpack() supplies the rest."""
+        record.update((k, v) for k, v in optional.items() if v)
+        return record
+
+    for cid, c in graph.claims.items():
+        number[cid] = len(number)
+        data["claims"].append(told(
+            {"id": cid, "status": c.status, "title": c.title,
+             "depth": depths.get(cid)},
+            root=bool(c.meta.get("root")), goal=bool(c.meta.get("goal")),
+            impact=graph.claim_impact.get(cid, 0),
+            frontier=cid in display_frontier,
+            lock=fmt_remaining(locks[cid]) if cid in locks else None,
+            via=graph.provenance.get(cid),
+            refuted_by=graph.refuted_by.get(cid, []),
+            refuters=c.get_list("refuted_by"),
+            kills=[r for r in c.get_list("invalidates") if r in graph.routes]))
+    touched = recent_touch_stamps(graph)
+    for rid, r in graph.routes.items():
+        tgt = r.meta.get("target")
+        if tgt not in graph.claims:
+            continue
+        # every route is panel-renderable by id, whether it draws as an edge,
+        # a junction or a stub
+        data["routes"].append(told(
+            {"id": rid, "title": r.title, "target": number[tgt],
+             "requires": [number[q] for q in r.get_list("requires") if q in number],
+             "status": r.status},
+            killers=graph.invalidated_by.get(rid, []), touched=touched.get(rid),
+            blocked=[number[q] for q in getattr(r, "blocked_on", None) or []
+                     if q in number]))
+    # semantic affinity: TF-IDF cosine over statements -> invisible
+    # attraction links, so conceptually close claims sit close on screen
+    titles = _digest(json.dumps([(cid, c.title) for cid, c in graph.claims.items()]))
+    affinity = build.old.get("affinity")
+    if not affinity or affinity[0] != titles:
+        affinity = [titles, semantic_affinity(
+            semantic_vectors(graph.claims, titles_only=True), threshold=0.45)]
+    build.new["affinity"] = affinity
+    data["affinity"] = affinity[1]
+    est = sum(1 for c in graph.claims.values() if c.status == "ESTABLISHED")
+    ref = sum(1 for c in graph.claims.values() if c.status == "REFUTED")
+    stats = (f"{len(graph.claims)} claims · {est} established · {ref} refuted · "
+             f"{len(graph.routes)} routes · {len(display_frontier)} frontier holes")
+    idx = (INDEX_TMPL.replace("__KATEX__", KATEX)
+                     .replace("__PALETTE__", PALETTE)
+                     .replace("__SANS__", SANS).replace("__MONO__", MONO)
+                     .replace("__SEARCH_JS__", SEARCH_JS)
+                     .replace("__DATA__", json.dumps(
+                         data, separators=(",", ":")).replace("<", "\\u003c"))
+                     .replace("__STATS__", html.escape(stats))
+                     .replace("__TITLE__", html.escape(SITE_TITLE)))
+    # a node may be called `index` or `nodes`, and then the page is the node's
+    if "index" not in graph.nodes:
+        _publish(os.path.join(SITE_DIR, "index.html"), idx)
+    # secondary: plain listing
+    B = ["<h1>All nodes</h1>",
+         "<table><tr><th>id</th><th>kind</th><th>status</th><th>title</th></tr>"]
+    for nid, n in sorted(graph.nodes.items()):
+        B.append(f"<tr><td class='art'><a href='{nid}.html'>{nid}</a></td>"
+                 f"<td>{n.kind}</td><td>{badge(n.status)}</td>"
+                 f"<td><a href='{nid}.html'>{html.escape(n.title)}</a></td></tr>")
+    B.append("</table>")
+    if "nodes" not in graph.nodes:
+        _publish(os.path.join(SITE_DIR, "nodes.html"),
+                 page(f"{SITE_TITLE} — all nodes", "\n".join(B)))
 
 
 # ---------------------------------------------------------------------------

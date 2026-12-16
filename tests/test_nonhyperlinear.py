@@ -381,10 +381,10 @@ class CounterfactualTests(Project):
         self.assertIn("reopens", index)
         self.assertNotIn('"html":', index)
         detail = json.loads((self.root / ".cairn" / "site" / "data" /
-                             "details-a.json").read_text(encoding="utf-8"))
+                             "details-0.json").read_text(encoding="utf-8"))
         self.assertIn("html", detail["antidote"])
         self.assertTrue((self.root / ".cairn" / "site" / "data" /
-                         "search.json").is_file())
+                         "search-0.json").is_file())
         self.assertIn('<option value="focus">one claim</option>', index)
         self.assertIn('<option value="goal">whole goal</option>', index)
         self.assertIn('ways per claim', index)
