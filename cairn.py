@@ -4238,7 +4238,9 @@ class _SiteRenderer:
                     busy.unregister(key.fileobj)
                     try:
                         result = json.loads(worker.stdout.readline())
-                    except (OSError, ValueError):
+                        if len(result["rows"]) != len(job["items"]):
+                            raise ValueError("not an answer to this job")
+                    except (OSError, ValueError, TypeError, LookupError):
                         self._drop(worker)
                         orphans.append(job)
                         continue
