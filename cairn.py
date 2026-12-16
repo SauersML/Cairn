@@ -4814,8 +4814,10 @@ def write_outputs(graph):
 
 def nearest_reachable(graph, ids):
     """[{id, nearest_reachable}] for lane tops that no live path reaches."""
+    index = globals().get("TitleIndex")       # one index for all the lookups
+    claims = index(graph.claims) if index and ids else graph.claims
     return [{"id": cid, "nearest_reachable": [m.id for _, m in similar_nodes(
-                graph.claims[cid].title, graph.claims, limit=4, threshold=0.2,
+                graph.claims[cid].title, claims, limit=4, threshold=0.2,
                 exclude={cid}, min_overlap=1) if m.reachable][:2]}
             for cid in ids]
 

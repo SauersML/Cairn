@@ -1,0 +1,386 @@
+"""The edit loop's shortcuts against the plain way of doing the same thing."""
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import random
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+CAIRN = Path(__file__).resolve().parents[1] / "cairn.py"
+WORDS = ("group ring field sofic amenable bound radical kernel not no rank "
+         "two three lattice").split()
+
+
+def load_cairn(root):
+    """The module as a process started in `root` would see it."""
+    with mock.patch.dict(os.environ, {"CAIRN_ROOT": str(root),
+                                      "CAIRN_STATE": str(root / "state")}):
+        spec = importlib.util.spec_from_file_location("cairn_check_test", CAIRN)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    return module
+
+
+class ParserTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        cls.cairn = load_cairn(Path(cls.tmp.name))
+
+    def outcome(self, parse, text):
+        try:
+            meta, body = parse(text, "p.md")
+        except self.cairn.FrontmatterError as e:
+            return str(e)
+        return repr(list(meta.items())), body
+
+    def same(self, text):
+        self.assertEqual(self.outcome(self.cairn._parse_lines, text),
+                         self.outcome(self.cairn.parse_frontmatter, text),
+                         repr(text))
+
+    def test_odd_documents(self):
+        for text in (
+                "", "---", "---\n", "---\n---", "---\n---\n", "---\na: 1\n---",
+                "---\na: 1\n---\n\n\nbody\n\n", "---\na: 1\n ---\t\nb: 2\n---\nx",
+                "---\r\na: 1\r\n---\r\nbody\r\n", "\x0c---\na: 1\n---\nbody",
+                "---\na: 1\n\x0c---\nb: 2\n---\nbody", "---\nt: a --- b\n---\nbody",
+                "---\nl:\n  - \n---\n", "---\nl:\n  -\n---\n", "---\nl:\n---\n",
+                "---\nl:\n  - a\n  k: v\n---\n", "---\nl:\n  k: v\n  k: w\n---\n",
+                "---\nl:\n  k:\n---\n", "---\nl:\n  k: [a, b]\n---\n",
+                "---\nl:\n  - a\n\n  - b\n---\n", "---\nl:\n \x0c- a\n---\n",
+                "---\nl: [a,\n  b]\n---\n", "---\nl: [a\n---\n", "---\nl: [\n---\n",
+                "---\nl: ['a,b', \"c]\", ]\n---\n", "---\nt: [a] and [b]\n---\n",
+                "---\na: 1\na: 2\n---\n", "---\nl:\nl: 2\n---\n", "---\n  - a\n---\n",
+                "---\nt: |\n  x\n---\n", "---\n# c\na: 1\n---\n", "---\nn: \u0663\n---\n",
+                "---\nn: \u00b2\n---\n", "---\nn: -0\nm: -\n---\n", "---\nt: '\n---\n",
+                "---\nt: a\u2028b\xa0\n---\n\x85body", "---\na: 1\n---\nx\n---\ny\n"):
+            with self.subTest(text=text):
+                self.same(text)
+
+    def test_random_documents(self):
+        rng = random.Random(1)
+        values = ["", " ", " x", " [a, b]", " [", " []", " true", " ~", " 12", " 'q'",
+                  " {a}", " a: b", " ---", " \xa0v\x0c", " # c", " [1, true, 'a,b']"]
+        fast = 0
+        for _ in range(4000):
+            lines = []
+            for _ in range(rng.randrange(6)):
+                key, value = rng.choice("abcde"), rng.choice(values)
+                lines.append(rng.choice([key + ":", key + ":", "  - ", "  " + key + ":"])
+                             + value)
+            if rng.random() < 0.1:
+                lines.append(rng.choice(["", " ", "#", "x", " ---", "\t- a", "\r"]))
+            text = "\n".join(["---", *lines, "---", rng.choice(["", "b", "\n---\nb\n"])])
+            self.same(text)
+            fast += self.cairn._parse_header("\n".join(lines)) is not None
+        self.assertGreater(fast, 100)      # or this compared nothing
+
+
+class RepositoryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve() / "repo"
+        self.research = self.root / "research"
+        self.research.mkdir(parents=True)
+        (self.root / ".gitignore").write_text(".cairn/\nstate/\nhistory-*\n")
+        self.clock = 1_797_380_000
+
+    def git(self, *argv, check=True):
+        self.clock += 60
+        stamp = f"{self.clock} +0000"
+        env = dict(os.environ, GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp,
+                   GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
+        return subprocess.run(["git", "-C", str(self.root), *argv], check=check,
+                              capture_output=True, text=True, env=env).stdout
+
+    def commit(self, message="c"):
+        self.git("add", "-A")
+        self.git("commit", "-qm", message, "--allow-empty")
+
+    def node(self, nid, head, body="body"):
+        (self.research / f"{nid}.md").write_text(
+            f"---\nrg: 2\nid: {nid}\n{head}---\n\n{body}\n", encoding="utf-8")
+
+    def claim(self, nid, extra="", title="a title", body="body"):
+        self.node(nid, f"kind: claim\ntitle: {title}\n{extra}", body)
+
+    def route(self, nid, target, *requires):
+        self.node(nid, f"kind: route\ntitle: a route\ntarget: {target}\n"
+                       f"requires: [{', '.join(requires)}]\n")
+
+    def random_graph(self, rng, n=9):
+        claims = [f"c{rng.choice(['', '-b', '-b-c'])}{i}" for i in range(n)]
+        for i, cid in enumerate(claims):
+            extra = "root: true\n" if i == 0 else ""
+            if rng.random() < 0.2:
+                extra += f"refuted_by: [{rng.choice(claims)}]\n"
+            if rng.random() < 0.2:
+                extra += f"invalidates: [r{rng.randrange(n)}]\n"
+            self.claim(cid, extra, " ".join(rng.choices(WORDS, k=5)))
+        for i in range(n):
+            self.route(f"r{i}", rng.choice(claims),
+                       *rng.sample(claims, rng.randrange(3)))
+        return claims
+
+    def disturb(self, rng, claims):
+        """One random uncommitted change."""
+        files = sorted(self.research.glob("[cr]*.md"))
+        path = rng.choice(files)
+        what = rng.randrange(7)
+        if what == 0:
+            path.unlink()
+        elif what == 1:
+            path.write_text(path.read_text() + "more\n")
+        elif what == 2:
+            self.route(f"r-new{rng.randrange(9)}", rng.choice(claims))
+        elif what == 3:
+            self.claim(f"c-new{rng.randrange(9)}")
+        elif what == 4:
+            path.write_text(path.read_text().replace("root: true", "root: 1"))
+        elif what == 5:
+            path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+        else:
+            new = f"{path.stem}-moved"
+            (self.research / f"{new}.md").write_text(
+                path.read_text().replace(f"id: {path.stem}\n", f"id: {new}\n"))
+            path.unlink()
+            self.git("add", "-A")
+
+    @staticmethod
+    def derived(graph):
+        return (graph.established, graph.refuted, graph.invalidated, graph.provenance,
+                graph.dead_work, graph.detached_tops, graph.frontier,
+                {i: (n.status, n.blocked_on, n.reachable)
+                 for i, n in graph.nodes.items()})
+
+    def test_baselines_equal_a_checkout_of_head(self):
+        rng = random.Random(3)
+        reused = 0
+        for _ in range(8):
+            for old in self.research.glob("*.md"):
+                old.unlink()
+            claims = self.random_graph(rng)
+            if not (self.root / ".git").exists():
+                self.git("init", "-q")
+            self.commit()
+            cairn = load_cairn(self.root)
+            plain, _ = cairn.compile_graph(use_cache=False)
+            want = self.derived(plain)
+            for _ in range(rng.randrange(1, 4)):
+                self.disturb(rng, claims)
+            current, _ = cairn.compile_graph(use_cache=False)
+            now = self.derived(current)
+            for graph in (cairn.head_graph(current),
+                          cairn.previous_graph(cairn.changed_research_files(),
+                                               current, cairn.GitStatus())):
+                if graph is None:
+                    continue
+                self.assertEqual(want, self.derived(graph))
+                self.assertEqual(now, self.derived(current))    # left alone
+                reused += graph is current
+        self.assertGreater(reused, 0)
+
+    def test_the_first_file_gets_the_credit_not_the_first_id(self):
+        self.claim("goal", "root: true\n")
+        self.route("a", "goal")
+        self.route("a-b", "goal")          # "a-b.md" < "a.md", but "a" < "a-b"
+        self.git("init", "-q")
+        self.commit()
+        self.route("zz", "goal")
+        cairn = load_cairn(self.root)
+        current, _ = cairn.compile_graph(use_cache=False)
+        self.assertEqual("a-b", cairn.head_graph(current).provenance["goal"])
+
+    def test_no_history_and_no_git(self):
+        self.claim("one", "root: true\n")
+        cairn = load_cairn(self.root)
+        with mock.patch.object(cairn, "_GIT", "/nonexistent/git"):
+            self.assertIsNone(cairn.changed_research_files())
+            self.assertIsNone(cairn.previous_graph(cairn.changed_research_files()))
+            self.assertEqual(127, cairn._git("status").returncode)
+            self.assertEqual({}, cairn.head_graph().nodes)
+        self.git("init", "-q")
+        self.git("add", "-A")
+        status = cairn.GitStatus()
+        self.assertEqual((None, {"one"}, {}), (status.head, status.changed, status.before))
+        self.assertEqual({}, cairn.head_graph().nodes)
+        self.assertIsNone(cairn.previous_graph({f"n{i}" for i in range(201)}))
+
+    def test_status_reads_every_kind_of_change(self):
+        for nid in ("kept", "edited", "gone", "uncached", "staged", "old-name"):
+            self.claim(nid, title=nid, body=f"a body long enough to follow {nid} " * 5)
+        self.git("init", "-q")
+        self.commit()
+        self.claim("edited", body="new")
+        (self.research / "gone.md").unlink()
+        self.git("rm", "-q", "--cached", "research/uncached.md")
+        self.claim("staged", body="new")
+        self.git("add", "research/staged.md")
+        self.git("mv", "research/old-name.md", "research/new-name.md")
+        self.claim("untracked")
+        (self.research / "caf\u00e9 x.md").write_text("not a node")
+        (self.research / "FRONTIER.md").write_text("generated")
+        (self.research / "sub").mkdir()
+        (self.research / "sub" / "deep.md").write_text("not a node")
+        cairn = load_cairn(self.root)
+        want = {"edited", "gone", "uncached", "staged", "new-name", "untracked",
+                "caf\u00e9 x"}
+
+        def seen(status):
+            fetched = {nid for nid, _ in cairn._cat_file_batch(
+                list(status.before.values()), list(status.before))}
+            return status.changed, status.renamed, fetched
+
+        expected = (want, {"old-name"},
+                    {"edited", "gone", "uncached", "staged", "old-name"})
+        self.assertEqual(expected, seen(cairn.GitStatus()))
+
+        # git before 2.17 knows neither of the flags used above
+        start = cairn.GitStatus._start
+
+        def old_git(*flags):
+            return start(*flags, *(["--no-such-flag"] if len(flags) > 1 else []))
+        with mock.patch.object(cairn.GitStatus, "_start", staticmethod(old_git)):
+            self.assertEqual(expected, seen(cairn.GitStatus()))
+
+    def test_history_is_remembered_and_extended(self):
+        rng = random.Random(5)
+        claims = self.random_graph(rng)
+        self.git("init", "-q")
+        self.commit()
+        cairn = load_cairn(self.root)
+        full = []
+        log_groups = cairn._log_groups
+
+        def counted(window, *revisions):
+            full.append(".." not in revisions[0])
+            return log_groups(window, *revisions)
+
+        def check(expect_full):
+            head = self.git("rev-parse", "HEAD").strip()
+            for window in (300, 3):
+                full.clear()
+                with mock.patch.object(cairn, "_log_groups", counted):
+                    got = cairn._history(head, window)
+                self.assertEqual(log_groups(window, head), got)
+                if window == 300:
+                    self.assertEqual(expect_full, full)
+                (self.root / ".cairn/cache/history.json").rename(
+                    self.root / f"history-{window}")
+            (self.root / "history-300").rename(self.root / ".cairn/cache/history.json")
+
+        check([True])
+        check([])                                   # same HEAD
+        for step in range(4):                       # a straight line onwards
+            self.claim(rng.choice(claims), body=f"step {step}")
+            (self.root / "other.txt").write_text(str(step))
+            self.commit()
+            self.git("commit", "-qm", "empty", "--allow-empty")
+        check([False])
+        branch = self.git("rev-parse", "--abbrev-ref", "HEAD").strip()
+        self.git("checkout", "-qb", "side", "HEAD~3")
+        self.claim("on-the-side")
+        self.commit()
+        check([True])                               # not a descendant
+        self.git("checkout", "-q", branch)
+        check([True])
+        self.git("merge", "-q", "side", "-m", "merge")
+        check([True])                               # no straight line
+
+    def test_recently_touched_equals_sorting_every_stamp(self):
+        rng = random.Random(7)
+        claims = self.random_graph(rng, 12)
+        self.git("init", "-q")
+        self.commit()
+        for step in range(5):
+            for cid in rng.sample(claims, 2):
+                self.claim(cid, body=f"step {step}")
+            self.commit()
+        cairn = load_cairn(self.root)
+        for pending in (0, 1, 9):
+            for i in range(pending):
+                self.claim(f"pending{i}")
+            graph, _ = cairn.compile_graph(use_cache=False)
+            stamps = cairn.recent_touch_stamps(graph)
+            today = cairn.time.strftime("%Y-%m-%d")
+            want = [(today if stamp == "9999" else stamp[:10], nid) for stamp, nid in
+                    sorted(((s, i) for i, s in stamps.items()), reverse=True)[:8]]
+            self.assertEqual(want, [(day, n.id) for day, n
+                                    in cairn.recently_touched(graph)])
+
+    def test_check_asks_git_for_the_status_once(self):
+        self.claim("one", "root: true\n")
+        self.git("init", "-q")
+        self.commit()
+        self.claim("one", "root: true\n", body="edited")
+        cairn = load_cairn(self.root)
+        calls = []
+        popen = subprocess.Popen
+
+        def spy(argv, *rest, **kw):
+            calls.append((argv[3:], kw))
+            return popen(argv, *rest, **kw)
+        with mock.patch.object(cairn.subprocess, "Popen", spy), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(0, cairn.cmd_check(
+                mock.Mock(changed=False, strict=False, json=False)))
+        status = [kw for argv, kw in calls if argv[0] == "status"]
+        self.assertEqual(1, len(status))
+        self.assertEqual("0", status[0]["env"]["GIT_OPTIONAL_LOCKS"])
+
+    def test_json_lists_every_detached_top_and_text_the_new_ones(self):
+        self.claim("top", "root: true\n", "sofic amenable group bound")
+        for i in range(12):
+            self.claim(f"lane{i:02}", title=f"sofic amenable kernel {i}")
+        self.git("init", "-q")
+        self.commit()
+        cairn = load_cairn(self.root)
+
+        def check(**kw):
+            args = {"changed": False, "strict": False, "json": False, **kw}
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                cairn.cmd_check(mock.Mock(**args))
+            return out.getvalue(), err.getvalue()
+        tops = json.loads(check(json=True)[0])["detached_tops"]
+        self.assertEqual([f"lane{i:02}" for i in range(12)], [t["id"] for t in tops])
+        self.assertNotIn("to reconnect a lane", check()[1])
+        for i in range(12):
+            self.claim(f"newlane{i:02}", title=f"sofic amenable field {i}")
+        said = check()[1]
+        self.assertEqual(10, said.count("  newlane"))
+        self.assertIn("... and 2 more", said)
+
+
+class ArtifactTests(unittest.TestCase):
+    def test_listing_folders_agrees_with_asking_for_each_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "many" / "deep").mkdir(parents=True)
+            for i in range(40):
+                (root / "many" / f"f{i}").touch()
+            (root / "many" / "dangling").symlink_to("nowhere")
+            (root / "many" / "link").symlink_to("f1")
+            (root / "top").touch()
+            cairn = load_cairn(root)
+            paths = [f"many/f{i}" for i in range(45)] + [
+                "many/dangling", "many/link", "many/F1", "many/", "many/.", "many/..",
+                "many/deep", "many/deep/x", "many//f1", "top", "", "gone/x",
+                str(root / "top"), "/gone", "a\0b"]
+            want = {p for p in paths if not os.path.exists(os.path.join(root, p))}
+            self.assertEqual(want, cairn.absent_paths(str(root), paths))
+            self.assertIn("many/dangling", want)
+
+
+if __name__ == "__main__":
+    sys.exit(unittest.main())
