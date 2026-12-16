@@ -1796,18 +1796,20 @@ def _similar_titles(claims, only_ids):
 
 def duplicate_findings(graph, only_ids=None, vecs=None):
     """(claim, candidate, score) triples not answered by distinct_from."""
-    candidates = []
+    candidates, signatures = [], {}
+
+    def signature(cid):  # a family of n variants meets in n^2 pairs
+        if cid not in signatures:
+            c = graph.claims[cid]
+            signatures[cid] = (_parameter_signature(c.title),
+                               _negation_signature(c.title + " " + c.id))
+        return signatures[cid]
+
     for cid, oid in _similar_titles(graph.claims, only_ids):
-        c, cand = graph.claims[cid], graph.claims[oid]
-        if (oid in (c.meta.get("distinct_from") or {})
-                or cid in (cand.meta.get("distinct_from") or {})):
-            continue
-        if _parameter_signature(c.title) != _parameter_signature(cand.title):
-            continue
-        if (_negation_signature(c.title + " " + c.id)
-                != _negation_signature(cand.title + " " + cand.id)):
-            continue
-        candidates.append((cid, oid))
+        if (signature(cid) == signature(oid)
+                and oid not in (graph.claims[cid].meta.get("distinct_from") or {})
+                and cid not in (graph.claims[oid].meta.get("distinct_from") or {})):
+            candidates.append((cid, oid))
     if not candidates:
         return []
     if vecs is None:
