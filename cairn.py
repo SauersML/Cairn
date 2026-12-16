@@ -1016,7 +1016,7 @@ def _bulk_stat(directory):
 
 def _unpack_bulk(raw):
     unpack = struct.Struct("=II16xiIIqqQQ").unpack_from
-    rows = []
+    names, stats, skip = [], [], {name.encode() for name in NON_NODE_FILES}
     for start in range(4, len(raw), _BULK_BUFFER):
         at, stop = start, start + _BULK_BUFFER - 68
         while at <= stop:
@@ -1025,17 +1025,15 @@ def _unpack_bulk(raw):
                 break
             if found != _BULK_WANT:
                 return None
-            name = raw[at + 24 + where:at + 23 + where + size]
+            name = bytes(raw[at + 24 + where:at + 23 + where + size])
             at += length
-            if name.endswith(b".md"):
-                name = os.fsdecode(bytes(name))
-                if name in NON_NODE_FILES:
-                    continue
+            if name[-3:] == b".md" and name not in skip:
                 if kind != 1:
                     return None
-                rows.append((name, sec * 1_000_000_000 + nsec, data, ino))
-    rows.sort()
-    return rows
+                names.append(name)
+                stats.append((sec * 1_000_000_000 + nsec, data, ino))
+    names = os.fsdecode(b"\0".join(names)).split("\0") if names else []
+    return sorted((name, *stat) for name, stat in zip(names, stats))
 
 
 class _Log:
@@ -1686,10 +1684,8 @@ def _read_changed(scan, old, repo, lock):
     nor another clone has parsed in that very version. Returns (index,
     {row: Node just parsed}, shared index, lock to publish under)."""
     rows = scan.rows()
-    known = ({sig[0]: (sig, r) for sig, r in zip(old.signatures(), old.records())}
-             if old else {})
-    found = [r if sig == row else None for row, (sig, r) in zip(
-        rows, (known.get(row[0], (None, None)) for row in rows))]
+    known = dict(zip(old.signatures(), old.records())) if old else {}
+    found = [known.get(row) for row in rows]
     todo = [i for i, r in enumerate(found) if r is None]
     index = _Index()
     index.logs = list(old.logs) if old else []
