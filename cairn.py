@@ -2071,9 +2071,25 @@ MATH_STOPWORDS = set(
     "there these this to under up was were where which while with without "
     "iff only if_and_only_if all any".split()) - {"in", "iff", "to"}
 _MATH_UNI = set(TEX_UNICODE) | set(SUB_DIGITS) | set(SUP_DIGITS)
-_SLUGRE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+){2,}$")
-_PATHRE = re.compile(r"[\w./-]+\.(?:md|py|lean|tex|json|ya?ml|sh|toml|txt|cff|g)\b")
-_LEANRE = re.compile(r"^[A-Za-z][\w']*(?:\.[A-Za-z][\w']*)+$")
+
+
+class _Pattern:
+    """A regex compiled when it is first used.  Only `site` needs the ones
+    below; compiled on import, they would double the start-up time of every
+    other command."""
+
+    def __init__(self, pattern, flags=0):
+        self._source = pattern, flags
+
+    def __getattr__(self, name):    # reached once per method, then it is ours
+        method = getattr(re.compile(*self._source), name)
+        setattr(self, name, method)
+        return method
+
+
+_SLUGRE = _Pattern(r"^[a-z0-9]+(?:-[a-z0-9]+){2,}$")
+_PATHRE = _Pattern(r"[\w./-]+\.(?:md|py|lean|tex|json|ya?ml|sh|toml|txt|cff|g)\b")
+_LEANRE = _Pattern(r"^[A-Za-z][\w']*(?:\.[A-Za-z][\w']*)+$")
 
 
 # What one character becomes, precomputed: the translator visits every character
@@ -2089,17 +2105,17 @@ _CHAR_ATOM.update((ch, ("op", t)) for ch, t in TEX_UNICODE.items())
 _CHAR_ATOM[" "] = ("sp", " ")
 _TOKEN_ATOM = {}  # token -> atom, filled as tokens are met (bounded below)
 # Longest first where one can begin another, as the parser below takes them.
-_TEX_TOKEN = re.compile("|".join([
+_TEX_TOKEN = _Pattern("|".join([
     r"[a-z]+(?:-[a-z]+)+", r"[A-Za-z]+", r"[0-9]+(?:\.[0-9]+)?", " ",
     *(re.escape(a) for a, _ in ASCII_OPS),
     r"[_^](?:\([^()]*\)|\{[^{}]*\}|[-+]?[A-Za-z0-9]+|[*'])",
     "[" + "".join(SUB_DIGITS) + "]+", "[" + "".join(SUP_DIGITS) + "]+", "."]),
     re.S)
-_TEX_WORD = re.compile(r"[A-Za-z]+")
-_TEX_NUMBER = re.compile(r"[0-9]+(?:\.[0-9]+)?")
-_TEX_SCRIPT = re.compile(r"[-+]?[A-Za-z0-9]+|[*']")
-_TEX_HYPHENATED = re.compile(r"[a-z]+(?:-[a-z]+)+")
-_TEX_COMMAND_END = re.compile(r"\\[A-Za-z]+$")
+_TEX_WORD = _Pattern(r"[A-Za-z]+")
+_TEX_NUMBER = _Pattern(r"[0-9]+(?:\.[0-9]+)?")
+_TEX_SCRIPT = _Pattern(r"[-+]?[A-Za-z0-9]+|[*']")
+_TEX_HYPHENATED = _Pattern(r"[a-z]+(?:-[a-z]+)+")
+_TEX_COMMAND_END = _Pattern(r"\\[A-Za-z]+$")
 
 
 def _word_atom(w):
@@ -2258,20 +2274,20 @@ def house_to_tex(src):
     return tex or None
 
 
-_COMMAND_LINE = re.compile(
+_COMMAND_LINE = _Pattern(
     r"(?:bin/|\./|python3?\s|git\s|lake\s|grep\s|cairn\s|msi\s|"
     r"sed\s|awk\s|rsync\s|gh\s)")
-_CONSTANT = re.compile(r"[A-Z][A-Z0-9_]{3,}$")
-_YAML_KEY = re.compile(r"[a-z_]+:\s*($|\[|\{)")
-_GLOB = re.compile(r"(?:[A-Za-z0-9_]{3,}|/)\*")
-_WORD_SLASH = re.compile(r"[A-Za-z0-9_]{3,}/[A-Za-z0-9_]{3,}")
-_ID_LIKE = re.compile(r"[a-z0-9][a-z0-9-]{3,}")
-_MATH_CHAR = re.compile("[" + "".join(map(re.escape, sorted(_MATH_UNI))) + "]")
-_MATH_SIGN = re.compile(r"[=<>]|[_^][({A-Za-z0-9]")
+_CONSTANT = _Pattern(r"[A-Z][A-Z0-9_]{3,}$")
+_YAML_KEY = _Pattern(r"[a-z_]+:\s*($|\[|\{)")
+_GLOB = _Pattern(r"(?:[A-Za-z0-9_]{3,}|/)\*")
+_WORD_SLASH = _Pattern(r"[A-Za-z0-9_]{3,}/[A-Za-z0-9_]{3,}")
+_ID_LIKE = _Pattern(r"[a-z0-9][a-z0-9-]{3,}")
+_MATH_CHAR = _Pattern("[" + "".join(map(re.escape, sorted(_MATH_UNI))) + "]")
+_MATH_SIGN = _Pattern(r"[=<>]|[_^][({A-Za-z0-9]")
 _MATH_NAMES = frozenset(GREEK_WORDS) | frozenset(OP_WORDS)
-_WORD_RUN = re.compile(r"\w+")
-_SHORT_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_^{}()'-]{0,3}")
-_FRACTION = re.compile(r"[0-9]+(?:[/^][0-9]+)+")
+_WORD_RUN = _Pattern(r"\w+")
+_SHORT_NAME = _Pattern(r"[A-Za-z][A-Za-z0-9_^{}()'-]{0,3}")
+_FRACTION = _Pattern(r"[0-9]+(?:[/^][0-9]+)+")
 
 
 def is_math_source(s, ids=()):
@@ -2310,7 +2326,7 @@ def tex_span(src, ids=(), display=False):
             f"{html.escape(tex)}</span>")
 
 
-_NOT_FORMULA = re.compile(
+_NOT_FORMULA = _Pattern(
     r"[│├└┌┬┴┼─┐╭╰•]|\[(?:OPEN|REFUTED|✓|✗)\]|^\s*[-*+]\s|\]\(|^#|"
     r"^\s{0,3}\w[\w .]{0,40}:\s*$")
 
@@ -2342,10 +2358,10 @@ def math_block(body, ids=()):
 # appears turns a mention into a link, one that vanishes turns it back.
 FILE_PROBES = {}
 _REPO_HAS = {}    # path -> _repo_has(path), for the length of one build
-_FILE_MENTION = re.compile(
+_FILE_MENTION = _Pattern(
     r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\.(?:md|lean|py|tex|json|ya?ml|toml|sh|txt|cff|g))"
     r"((?::\d+(?:[-–]\d+)?)?)")
-_URL = re.compile(r"(?<![\w\"'=])(https?://[^\s<>\"')\]]+)")
+_URL = _Pattern(r"(?<![\w\"'=])(https?://[^\s<>\"')\]]+)")
 
 
 def file_page_name(path):
@@ -2372,9 +2388,9 @@ def _probe_file(path):
     return has
 
 
-_TAG = re.compile(r"(<[^>]+>)")
-_FILE_EXT = re.compile(r"\.(?:md|lean|py|tex|json|ya?ml|toml|sh|txt|cff|g)")
-_PIN_RANGE = re.compile(r"[-–]")
+_TAG = _Pattern(r"(<[^>]+>)")
+_FILE_EXT = _Pattern(r"\.(?:md|lean|py|tex|json|ya?ml|toml|sh|txt|cff|g)")
+_PIN_RANGE = _Pattern(r"[-–]")
 
 
 def linkify_prose(html_str):
@@ -2418,13 +2434,13 @@ def _file_link(m):
             f"{path}{pin}</a>")
 
 
-_CODE_SPAN = re.compile(r"`([^`]+)`")
-_BOLD = re.compile(r"\*\*([^*]+)\*\*")
-_EMPHASIS = re.compile(r"(?<![\w*])\*([^*]+)\*(?![\w*])")
-_MD_LINK = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
-_HELD = re.compile(r"\x00(\d+)\x00")
-_HEADING = re.compile(r"(#{1,4})\s+(.*)$")
-_BULLET = re.compile(r"\s*[-*]\s+")
+_CODE_SPAN = _Pattern(r"`([^`]+)`")
+_BOLD = _Pattern(r"\*\*([^*]+)\*\*")
+_EMPHASIS = _Pattern(r"(?<![\w*])\*([^*]+)\*(?![\w*])")
+_MD_LINK = _Pattern(r"\[([^\]]+)\]\(([^)]+)\)")
+_HELD = _Pattern(r"\x00(\d+)\x00")
+_HEADING = _Pattern(r"(#{1,4})\s+(.*)$")
+_BULLET = _Pattern(r"\s*[-*]\s+")
 
 
 def md_to_html(md, ids=(), tex_cache=None):
@@ -3946,7 +3962,7 @@ __SEARCH_JS__
 """
 
 
-_ID_TOKEN = re.compile(r"[a-z0-9][a-z0-9-]{1,63}")
+_ID_TOKEN = _Pattern(r"[a-z0-9][a-z0-9-]{1,63}")
 
 
 def autolink(html_str, ids):
@@ -4102,12 +4118,19 @@ I_CURRENT = 6     # in a render job's item: the page needs no writing
 
 # Words the renderer itself can put into a page: a page's record names the
 # others it generated, and an id equal to one of THESE re-renders everything.
-_MARKUP_WORDS = frozenset(_ID_TOKEN.findall(" ".join([
-    *TEX_UNICODE.values(), *GREEK_WORDS.values(), *OP_WORDS.values(),
-    *(t for _, t in ASCII_OPS),
-    r"\mathrm \text \bar amp lt gt quot x27 h1 h2 h3 h4 h5 ul li em pre code "
-    "strong span div class tex texd data-src mathblock href html fileref "
-    "target blank rel noopener"])))
+_MARKUP_WORDS = frozenset()
+
+
+def _markup_words():
+    global _MARKUP_WORDS
+    if not _MARKUP_WORDS:
+        _MARKUP_WORDS = frozenset(_ID_TOKEN.findall(" ".join([
+            *TEX_UNICODE.values(), *GREEK_WORDS.values(), *OP_WORDS.values(),
+            *(t for _, t in ASCII_OPS),
+            r"\mathrm \text \bar amp lt gt quot x27 h1 h2 h3 h4 h5 ul li em pre "
+            "code strong span div class tex texd data-src mathblock href html "
+            "fileref target blank rel noopener"])))
+    return _MARKUP_WORDS
 
 
 def _digest(data):
@@ -4169,7 +4192,7 @@ _TEX_CACHE = {}
 
 def _render_text(text, ids):
     """(html, words): a rendered body, and the id-shaped words in the HTML
-    that are neither in the text nor in _MARKUP_WORDS -- `n - 1` typesets as
+    that are neither in the text nor in _markup_words() -- `n - 1` typesets as
     `n-1`, and a node of that name would be linked there."""
     if len(_TEX_CACHE) > 200_000:
         _TEX_CACHE.clear()
@@ -4178,7 +4201,7 @@ def _render_text(text, ids):
     known = words & ids
     if known:
         out = _autolink_known(out, known)
-    words -= _MARKUP_WORDS
+    words -= _markup_words()
     words.difference_update(_ID_TOKEN.findall(text))
     return out, " ".join(sorted(words))
 
@@ -4412,7 +4435,7 @@ class _SiteBuild:
         self.new = {"generator": self.old["generator"],
                     "ids": " ".join(ids), "pages": {}, "shards": {}}
         self.moved = ids ^ set(self.old["ids"].split())
-        if self.moved & _MARKUP_WORDS:
+        if self.moved & _markup_words():
             self.old["pages"] = {}
         self.files = {}       # site-relative name -> identity, as found
         for sub_dir in ("", "data/"):
