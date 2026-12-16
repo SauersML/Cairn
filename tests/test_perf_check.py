@@ -1,4 +1,5 @@
 """The edit loop's shortcuts against the plain way of doing the same thing."""
+import ast
 import contextlib
 import importlib.util
 import io
@@ -393,6 +394,21 @@ class RepositoryTests(unittest.TestCase):
         said = check()[1]
         self.assertEqual(10, said.count("  newlane"))
         self.assertIn("... and 2 more", said)
+
+
+class SourceTests(unittest.TestCase):
+    def test_no_top_level_name_is_defined_twice(self):
+        # In one file edited on many branches, two helpers of the same name
+        # merge without a conflict, and the later one silently replaces the
+        # earlier under its callers.
+        first, twice = {}, []
+        for item in ast.parse(CAIRN.read_text(encoding="utf-8")).body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if item.name in first:
+                    twice.append(f"{item.name}: lines {first[item.name]} and {item.lineno}")
+                first.setdefault(item.name, item.lineno)
+        self.assertEqual([], twice)
+        self.assertIn("cmd_check", first)
 
 
 class ArtifactTests(unittest.TestCase):
