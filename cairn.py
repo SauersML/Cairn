@@ -258,17 +258,23 @@ class FrontmatterError(Exception):
         super().__init__(f"{path}:{line}: {msg}")
 
 
+_WORDS = {"": None, "null": None, "~": None, "true": True, "True": True,
+          "false": False, "False": False}
+_INT_RE = re.compile(r"-?\d+")
+_KEY_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*):(.*)")
+# one match per header line, so a count tells whether every line was understood
+_LINE_RE = re.compile(r"^(?:([A-Za-z_][A-Za-z0-9_-]*):|[ \t]+- |[ \t]+"
+                      r"([A-Za-z_][A-Za-z0-9_-]*):)(.*)$", re.M)
+
+
 def _scalar(tok):
     tok = tok.strip()
-    if tok in ("", "null", "~"):
-        return None
-    if tok in ("true", "True"):
-        return True
-    if tok in ("false", "False"):
-        return False
+    if tok in _WORDS:
+        return _WORDS[tok]
     if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in "\"'":
         return tok[1:-1]
-    if re.fullmatch(r"-?\d+", tok):
+    # \d and isdecimal() agree on every character, ASCII or not
+    if tok[-1].isdecimal() and _INT_RE.fullmatch(tok):
         return int(tok)
     return tok
 
@@ -277,6 +283,8 @@ def _inline_list(tok):
     inner = tok.strip()[1:-1].strip()
     if not inner:
         return []
+    if '"' not in inner and "'" not in inner:
+        return [_scalar(x) for x in inner.split(",")]
     parts, cur, q = [], "", None
     for ch in inner:
         if q:
@@ -295,6 +303,69 @@ def _inline_list(tok):
 
 
 def parse_frontmatter(text, path):
+    """(meta, body) of one document, or FrontmatterError with its line."""
+    # The body is most of the file and the header is a few regular lines, so
+    # find the closing fence without splitting the text. Whatever this path
+    # does not recognise, including every error, is left to _parse_lines.
+    if text.startswith("---\n"):
+        end = text.find("\n---\n", 3)
+        if end >= 0:
+            head = text[4:end]
+            # a fence may carry whitespace, so any other dashes are suspect
+            if "---" not in head:
+                meta = _parse_header(head)
+                if meta is not None:
+                    return meta, text[end + 5:].strip("\n")
+    return _parse_lines(text, path)
+
+
+def _parse_header(head):
+    """Meta of a header made only of `key: value`, `key:` + `  - item` and
+    `key:` + `  sub: value` lines; None for anything else."""
+    rows = _LINE_RE.findall(head)
+    if not head or len(rows) != head.count("\n") + 1:
+        return None
+    meta, key, block = {}, None, None
+    for top, sub, rest in rows:
+        rest = rest.strip()
+        if top:
+            if key is not None:
+                meta[key] = block
+                key = block = None
+            if top in meta:
+                return None
+            if not rest:
+                key = top
+                meta[key] = None
+            elif rest[0] == "[":
+                if rest[-1] != "]":
+                    return None
+                meta[top] = _inline_list(rest)
+            elif rest[0] in "{|>&*":
+                return None
+            else:
+                meta[top] = _scalar(rest)
+        elif key is None:
+            return None
+        elif sub:
+            if block is None:
+                block = {}
+            if (block.__class__ is not dict or sub in block or not rest
+                    or (rest[0] == "[" and rest[-1] == "]")):
+                return None
+            block[sub] = _scalar(rest)
+        else:
+            if block is None:
+                block = []
+            if block.__class__ is not list or not rest:
+                return None      # a bare dash is an error, not an empty item
+            block.append(_scalar(rest))
+    if key is not None:
+        meta[key] = block
+    return meta
+
+
+def _parse_lines(text, path):
     lines = text.split("\n")
     if not lines or lines[0].strip() != "---":
         raise FrontmatterError(path, 1, "file must start with '---' frontmatter")
@@ -314,7 +385,7 @@ def parse_frontmatter(text, path):
             continue
         if raw.startswith((" ", "\t")):
             raise FrontmatterError(path, ln, f"unexpected indentation: {raw!r}")
-        m = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*):(.*)$", raw)
+        m = _KEY_RE.fullmatch(raw)
         if not m:
             raise FrontmatterError(path, ln, f"expected 'key: value', got {raw!r}")
         key, rest = m.group(1), m.group(2).strip()
@@ -349,7 +420,7 @@ def parse_frontmatter(text, path):
                 mode = "list"
                 items.append(_scalar(t[2:]))
             else:
-                m2 = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*):(.*)$", t)
+                m2 = _KEY_RE.fullmatch(t)
                 if not m2 or mode == "list":
                     raise FrontmatterError(path, ln2, f"expected '- item' or 'sub: value', got {t!r}")
                 mode = "map"
