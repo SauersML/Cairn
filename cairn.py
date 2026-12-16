@@ -4133,7 +4133,7 @@ def _markup_words():
     return _MARKUP_WORDS
 
 
-def _digest(data):
+def _site_digest(data):
     import hashlib
     if isinstance(data, str):
         data = data.encode("utf-8", "surrogatepass")
@@ -4144,7 +4144,7 @@ def _file_sig(st):
     return [st.st_mtime_ns, st.st_size, st.st_ino]
 
 
-def _publish(path, text):
+def _site_publish(path, text):
     """Put `text` at `path` and return the file's identity.
 
     A reader or a second build sees the old file or the new one, never part
@@ -4242,9 +4242,9 @@ def _render_site_job(job, ids):
             shard.append(before + json.dumps(body) + after)
         rows.append(None if current else [
             len(body.encode("utf-8")),
-            _publish(path, page(title, head + body)), deps])
+            _site_publish(path, page(title, head + body)), deps])
         if len(rows) in ends:
-            shards.append(_publish(os.path.join(SITE_DIR, ends[len(rows)]),
+            shards.append(_site_publish(os.path.join(SITE_DIR, ends[len(rows)]),
                                    "{" + ",".join(shard) + "}"))
             shard = []
     return {"rows": rows, "shards": shards}
@@ -4389,10 +4389,10 @@ def _generator_id():
     """Digest of everything that shapes a page without being in the graph."""
     try:
         with open(__file__, "rb") as f:
-            program = _digest(f.read())
+            program = _site_digest(f.read())
     except (OSError, NameError):
         program = __version__
-    return _digest(repr((SITE_STATE_FORMAT, sys.version, program)))
+    return _site_digest(repr((SITE_STATE_FORMAT, sys.version, program)))
 
 
 def _site_state_path():
@@ -4405,7 +4405,7 @@ def _read_site_state(generator):
     try:
         with open(_site_state_path(), encoding="utf-8") as f:
             digest, text = f.readline().strip(), f.read()
-        if digest == _digest(text):
+        if digest == _site_digest(text):
             state = json.loads(text)
             if state["generator"] == generator:
                 return state
@@ -4418,7 +4418,7 @@ def _write_site_state(state):
     text = json.dumps(state, separators=(",", ":"))
     try:
         os.makedirs(CACHE_DIR, exist_ok=True)
-        _publish(_site_state_path(), _digest(text) + "\n" + text)
+        _site_publish(_site_state_path(), _site_digest(text) + "\n" + text)
     except OSError:
         pass   # only the next build's speed depends on it
 
@@ -4472,7 +4472,7 @@ class _SiteBuild:
     def item(self, name, title, head, text, verbatim=False,
              before=None, after=None):
         """(job item, its digests, the work it is, in characters to render)"""
-        digests = [_digest(title + "\0" + head), _digest(text)]
+        digests = [_site_digest(title + "\0" + head), _site_digest(text)]
         row = self.old["pages"].get(name)
         have, current = None, False
         if row and self._text_current(row, text, digests[1]):
@@ -4713,7 +4713,7 @@ def write_node_pages(build, graph, locks, web, ref):
     for key in sorted(shards, key=lambda k: -1 if k is None else k):
         members = shards[key]
         name = None if key is None else f"data/details-{key}.json"
-        digest = name and _digest("\n".join(inputs[nid] for nid in members))
+        digest = name and _site_digest("\n".join(inputs[nid] for nid in members))
         if all(items[nid][0][I_CURRENT] for nid in members) and (
                 not name or build.shard_current(name, digest)):
             for nid in members:
@@ -4741,10 +4741,10 @@ def _write_search_shards(build, graph, corpus, digests):
     """The statements as the palette searches them: {id: text} per shard."""
     for key, members in corpus.items():
         name = f"data/search-{key}.json"
-        digest = _digest(" ".join(f"{nid} {digests[nid]}" for nid in members))
+        digest = _site_digest(" ".join(f"{nid} {digests[nid]}" for nid in members))
         if build.shard_current(name, digest):
             continue
-        build.new["shards"][name] = [digest, _publish(
+        build.new["shards"][name] = [digest, _site_publish(
             os.path.join(SITE_DIR, name), json.dumps(
                 {nid: " ".join(graph.nodes[nid].body.split()) for nid in members},
                 separators=(",", ":")))]
@@ -4813,7 +4813,7 @@ def _write_index(build, graph, locks):
                      if q in number]))
     # semantic affinity: TF-IDF cosine over statements -> invisible
     # attraction links, so conceptually close claims sit close on screen
-    titles = _digest(json.dumps([(cid, c.title) for cid, c in graph.claims.items()]))
+    titles = _site_digest(json.dumps([(cid, c.title) for cid, c in graph.claims.items()]))
     affinity = build.old.get("affinity")
     if not affinity or affinity[0] != titles:
         affinity = [titles, semantic_affinity(
@@ -4834,7 +4834,7 @@ def _write_index(build, graph, locks):
                      .replace("__TITLE__", html.escape(SITE_TITLE)))
     # a node may be called `index` or `nodes`, and then the page is the node's
     if "index" not in graph.nodes:
-        _publish(os.path.join(SITE_DIR, "index.html"), idx)
+        _site_publish(os.path.join(SITE_DIR, "index.html"), idx)
     # secondary: plain listing
     B = ["<h1>All nodes</h1>",
          "<table><tr><th>id</th><th>kind</th><th>status</th><th>title</th></tr>"]
@@ -4844,7 +4844,7 @@ def _write_index(build, graph, locks):
                  f"<td><a href='{nid}.html'>{html.escape(n.title)}</a></td></tr>")
     B.append("</table>")
     if "nodes" not in graph.nodes:
-        _publish(os.path.join(SITE_DIR, "nodes.html"),
+        _site_publish(os.path.join(SITE_DIR, "nodes.html"),
                  page(f"{SITE_TITLE} — all nodes", "\n".join(B)))
 
 
