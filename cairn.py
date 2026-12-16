@@ -539,20 +539,18 @@ def lint_nodes(nodes, errors, repo=REPO):
 # ---------------------------------------------------------------------------
 
 class _Solver:
-    """The AND/OR graph over node positions instead of ids.
+    """The AND/OR graph with claims and routes numbered in file order.
 
     Built once per graph, because one command may solve many times: every
     counterfactual (`why`, `impact`, necessity) is a solve. A premise listed
     twice is waited for twice, on both sides of the count."""
 
-    def __init__(self, target, premises, refutes, kills):
-        self.target = target        # route -> claim, -1 when it names none
-        self.premises = premises    # route -> [claims]
-        self.kills = kills          # claim -> [routes it invalidates]
-        self.refutes = refutes      # claim -> [claims it proves false]
-        self.missing = [len(reqs) for reqs in premises]
-        self.live = [i for i, t in enumerate(target) if t >= 0]
-        self.waiting = waiting = [()] * len(target)   # claim -> [routes]
+    def __init__(self, claims, target, premises, refuters, kills):
+        self.target = target          # per route: claim, -1 when unknown
+        self.premises = premises      # per route: [claims]
+        self.refuters = refuters      # [claim, [claims that prove it false]]
+        self.kills = kills            # [claim, [routes it invalidates]]
+        self.waiting = waiting = [()] * claims      # per claim: [routes]
         for route, reqs in enumerate(premises):
             for claim in reqs:
                 if waiting[claim]:
@@ -560,10 +558,10 @@ class _Solver:
                 else:
                     waiting[claim] = [route]
         # what a refutation disables: every route into or through the claim
-        self.fallout = {c: list(waiting[c]) for cs in refutes.values() for c in cs}
-        for route in self.live:
-            if target[route] in self.fallout:
-                self.fallout[target[route]].append(route)
+        self.fallout = {c: list(waiting[c]) for c, _ in refuters}
+        for route, claim in enumerate(target if refuters else ()):
+            if claim in self.fallout:
+                self.fallout[claim].append(route)
 
     def fixpoint(self, given, inv, ref):
         """The claims that follow from `given` through routes outside `inv`
@@ -571,27 +569,27 @@ class _Solver:
 
         Which of several proofs gets reported is output, and it is the one a
         repeated sweep over all routes in file order meets first. So routes
-        fire by (sweep, position): when the last premise falls at (k, i), a
+        fire by (sweep, number): when the last premise falls at (k, i), a
         route behind i is met later in sweep k and any other in sweep k + 1.
         The heap holds both numbers in one integer."""
         from heapq import heappop, heappush
         target, waiting, size = self.target, self.waiting, len(self.target)
-        est, fired, missing = set(given), [], self.missing[:]
+        est, fired, missing = set(given), [], list(map(len, self.premises))
         for claim in given:
             for route in waiting[claim]:
                 missing[route] -= 1
-        heap = [route for route in self.live if not missing[route]]
+        heap = [route for route, n in enumerate(missing) if not n]
         while heap:
             key = heappop(heap)
             i = key % size
             claim = target[i]
-            if claim in est or i in inv or claim in ref:
+            if claim < 0 or claim in est or i in inv or claim in ref:
                 continue
             est.add(claim)
             fired.append(i)
             for route in waiting[claim]:
                 missing[route] -= 1
-                if not missing[route] and target[route] >= 0:
+                if not missing[route]:
                     heappush(heap, key - i + route + (0 if route > i else size))
         return est, fired
 
@@ -632,8 +630,8 @@ class _Solver:
                 est, fired = self.extend(start, given - prev_ref,
                                          prev_inv, prev_ref), None
             rounds.append((prev_inv, prev_ref, est))
-            refuted = {c for q, cs in self.refutes.items() if q in est for c in cs}
-            inv = {r for c, rs in self.kills.items() if c in est for r in rs}
+            refuted = {c for c, by in self.refuters if not est.isdisjoint(by)}
+            inv = {r for c, routes in self.kills if c in est for r in routes}
             for claim in refuted:
                 inv.update(self.fallout[claim])
             if inv == prev_inv and refuted == prev_ref:
@@ -652,15 +650,16 @@ class Graph:
     state that does not fit raises ValueError before any node or `errors` has
     been touched, so the caller can still compile from scratch."""
 
-    # the columns of an exported state; positions count nodes in file order
+    # The columns of an exported state. It names no node: claims and routes
+    # are numbered, each in file order.
     STATE_FORMAT = 1
     STATE_LISTS = ("roots", "goals", "frontier", "internal_open",
                    "unreachable_open", "dead_work", "detached_tops",
                    "_undecomposed")
     STATE_COLUMNS = STATE_LISTS + (
         "flags",            # one letter per node: kind, status, reachability
-        "target",           # per route: position of its claim, or -1
-        "requires",         # per route: positions of its known premises
+        "target",           # per route: its claim, -1 when unknown
+        "requires",         # per route: its known premises
         "refuted_by",       # [claim, its known refuters], where there are any
         "invalidates",      # [claim, its known routes], where there are any
         "obstructors",      # claims that name anything in either field
@@ -669,10 +668,9 @@ class Graph:
         "claim_impact",     # per claim
         "rounds",           # [inv, ref, est less final, final less est]
         "errors")           # what compile() found
-    # flag letter -> (kind, status); upper case means reachable
-    STATE_FLAGS = {"o": ("claim", "OPEN"), "e": ("claim", "ESTABLISHED"),
-                   "f": ("claim", "REFUTED"), "p": ("route", "OPEN"),
-                   "c": ("route", "COMPLETE"), "x": ("route", "INVALIDATED")}
+    # Statuses of claims, then of routes; upper case means reachable.
+    STATE_FLAGS = {"o": "OPEN", "e": "ESTABLISHED", "f": "REFUTED",
+                   "p": "OPEN", "c": "COMPLETE", "x": "INVALIDATED"}
 
     def __init__(self, nodes, errors, repo=REPO, state=None):
         self.nodes = nodes
@@ -696,20 +694,20 @@ class Graph:
         return est, refuted, inv, stable
 
     def _named(self, forced, known):
-        ids, at, forced = self._ids, self._at, set(forced)
-        given = {at[c] for c in forced if c in self.claims}
+        cids, rids, forced = self._cids, self._rids, set(forced)
+        given = {self._claim_no[c] for c in forced if c in self.claims}
         est, refuted, inv, fired, stable, _ = self._solver.solve(given, known)
-        est = {ids[i] for i in est}
+        est = {cids[i] for i in est}
         est.update(c for c in forced if c not in self.claims)
-        target = self._solver.target
-        return (est, {ids[i] for i in refuted}, {ids[i] for i in inv},
-                {ids[target[i]]: ids[i] for i in fired or ()}, stable)
+        return (est, {cids[i] for i in refuted}, {rids[i] for i in inv},
+                {self.route_target[rids[i]]: rids[i] for i in fired or ()}, stable)
 
     def compile(self):
         claims, routes = self.claims, self.routes
         self._trees = {}
-        self._ids = ids = list(self.nodes)
-        self._at = self._derive_at()
+        self._cids, self._rids = cids, rids = list(claims), list(routes)
+        self._claim_no = number = self._derive_claim_no()
+        self._route_no = {rid: i for i, rid in enumerate(rids)}
         self.route_target, self.route_requires = {}, {}
         self.routes_into = {}     # claim -> [route ids]
         self.required_by = {}     # claim -> [route ids]
@@ -734,7 +732,14 @@ class Graph:
                     self._refuters[cid] = by
             self.invalidates_from[cid] = [r for r in closes if r in routes]
         self.refutes_from = self._derive_refutes_from()
-        self._solver = self._derive_solver()
+        self._solver = _Solver(
+            len(claims),
+            [number[tgt] if isinstance(tgt, str) and tgt in claims else -1
+             for tgt in self.route_target.values()],
+            [[number[q] for q in reqs] for reqs in self.route_requires.values()],
+            [[number[c], [number[q] for q in by]] for c, by in self._refuters.items()],
+            [[number[c], [self._route_no[r] for r in closes]]
+             for c, closes in self.invalidates_from.items() if closes])
 
         est, refuted, inv, fired, stable, rounds = self._solver.solve()
         # A counterfactual almost always leaves these early rounds as they
@@ -745,10 +750,10 @@ class Graph:
             found.append(("error", "stratification", "invalidation/refutation is not stratified: "
                           "derived states oscillate; break the cycle between an obstruction "
                           "or refuter claim and a route it depends on"))
-        self.established = est = {ids[i] for i in est}
-        self.refuted = refuted = {ids[i] for i in refuted}
-        self.invalidated = inv = {ids[i] for i in inv}
-        self.provenance = {self.route_target[ids[i]]: ids[i] for i in fired}
+        self.established = est = {cids[i] for i in est}
+        self.refuted = refuted = {cids[i] for i in refuted}
+        self.invalidated = inv = {rids[i] for i in inv}
+        self.provenance = {self.route_target[rids[i]]: rids[i] for i in fired}
         self.refuted_by = self._derive_refuted_by()          # claim -> [established refuters]
         self.invalidated_by = self._derive_invalidated_by()  # route -> [established claims]
 
@@ -905,77 +910,87 @@ class Graph:
         are text so that a command pays only for parsing those it reads."""
         if "_state" in self.__dict__:
             return self._state
-        at, est, refuted, inv = self._at, self.established, self.refuted, self.invalidated
+        number, solver = self._claim_no, self._solver
+        est, refuted, inv = self.established, self.refuted, self.invalidated
         flags = []
         for nid, n in self.nodes.items():
             flag = (("f" if nid in refuted else "e" if nid in est else "o")
                     if nid in self.claims else
-                    "x" if nid in inv else "p" if n.blocked_on else "c")
+                    "x" if nid in inv else "p" if self._blocked_on(nid) else "c")
             flags.append(flag.upper() if n.reachable else flag)
-        final = {at[c] for c in est}
+        final = {number[c] for c in est}
         columns = {
-            "target": [at[t] if isinstance(t, str) and t in self.claims else -1
-                       for t in self.route_target.values()],
-            "requires": [[at[q] for q in reqs]
-                         for reqs in self.route_requires.values()],
-            "refuted_by": [[at[c], [at[q] for q in by]]
-                           for c, by in self._refuters.items()],
-            "invalidates": [[at[c], [at[r] for r in closes]]
-                            for c, closes in self.invalidates_from.items() if closes],
-            "obstructors": sorted(at[c] for c in self._obstructors),
-            "proven": [at[rid] for rid in self.provenance.values()],
-            "both": sorted(at[c] for c in est & refuted),
+            "target": solver.target, "requires": solver.premises,
+            "refuted_by": solver.refuters, "invalidates": solver.kills,
+            "obstructors": sorted(number[c] for c in self._obstructors),
+            "proven": [self._route_no[rid] for rid in self.provenance.values()],
+            "both": sorted(number[c] for c in est & refuted),
             "claim_impact": list(self.claim_impact.values()),
             "rounds": [[sorted(i), sorted(r), sorted(e - final), sorted(final - e)]
                        for i, r, e in self._rounds],
             "errors": self._found}
         for name in self.STATE_LISTS:
-            columns[name] = [at[c] for c in getattr(self, name)]
+            columns[name] = [number[c] for c in getattr(self, name)]
         columns = {name: json.dumps(value, separators=(",", ":"))
                    for name, value in columns.items()}
         columns["flags"] = "".join(flags)
         return {"format": self.STATE_FORMAT, "columns": columns,
-                "sum": self._state_sum(self._ids, columns)}
+                "sum": self._state_sum(self.nodes, columns)}
 
     @staticmethod
     def _state_sum(ids, columns):
         """Ties the columns to each other and to the order of the nodes: a
         column is parsed long after the chance to compile instead is gone."""
         import zlib
-        return zlib.crc32("\n".join(
-            ids + [columns[name] for name in sorted(columns)]).encode("utf-8", "surrogatepass"))
+        text = "\n".join([*ids, *(columns[name] for name in sorted(columns))])
+        return zlib.crc32(text.encode("utf-8", "surrogatepass"))
 
     def _restore(self, state):
-        ids = list(self.nodes)
+        from itertools import compress
+        nodes = self.nodes
         columns = state.get("columns") if isinstance(state, dict) else None
         if (not isinstance(columns, dict)
                 or state.get("format") != self.STATE_FORMAT
                 or set(columns) != set(self.STATE_COLUMNS)
                 or not all(isinstance(text, str) for text in columns.values())
-                or len(columns["flags"]) != len(ids)
-                or state.get("sum") != self._state_sum(ids, columns)):
+                or len(columns["flags"]) != len(nodes)
+                or state.get("sum") != self._state_sum(nodes, columns)):
             raise ValueError("solver state does not fit these nodes")
-        self._state, self._ids, flags = state, ids, columns["flags"]
-        self.claims, self.routes, table = {}, {}, {}
-        for flag, (kind, status) in self.STATE_FLAGS.items():
-            side = self.claims if kind == "claim" else self.routes
-            table[flag] = (side, status, False)
-            table[flag.upper()] = (side, status, True)
-        for (nid, n), flag in zip(self.nodes.items(), flags):
-            side, n.status, n.reachable = table[flag]
-            side[nid] = n
-        for nid, flag in zip(ids, flags):
-            if flag in "eEfFxX":
-                self.nodes[nid].status_reasons = self._reasons(nid)
-            elif flag in "pP":
-                self.nodes[nid].blocked_on = self._blocked_on(nid)
+        self._state = state
+        self.claims = dict(compress(nodes.items(), self._flagged("oef")))
+        self.routes = dict(compress(nodes.items(), self._flagged("pcx")))
+        status = {}
+        for flag, name in self.STATE_FLAGS.items():
+            status[flag] = status[flag.upper()] = name
+        for n, name in zip(nodes.values(), map(status.get, columns["flags"])):
+            n.status = name
+        for n in compress(nodes.values(), self._flagged("OEFPCX", exact=True)):
+            n.reachable = True
+        # the two lists most nodes are never asked for: a Node that knows its
+        # graph fetches them when they are, any other gets them now
+        lazy = "_graph" in vars(Node)
+        for nid, n in compress(nodes.items(), self._flagged("efpx")):
+            if lazy:
+                n._graph = self
+            elif n.status == "OPEN":
+                n.blocked_on = self._blocked_on(nid)
+            else:
+                n.status_reasons = self._reasons(nid)
         self.errors.extend(self._found)
+
+    def _node_list(self, nid, name):
+        """What a restored node's `status_reasons` or `blocked_on` holds."""
+        if name == "blocked_on":
+            return (self._blocked_on(nid) if nid in self.routes
+                    and nid not in self.invalidated else [])
+        return (self._reasons(nid) if nid in self.established
+                or nid in self.refuted or nid in self.invalidated else [])
 
     def __getattr__(self, name):
         # Reached only for a field that a restored graph was not asked for yet.
         if "_state" in self.__dict__:
             if name in self.STATE_LISTS:
-                value = [self._ids[i] for i in self._column(name)]
+                value = [self._cids[i] for i in self._column(name)]
             else:
                 derive = getattr(type(self), "_derive_" + name.lstrip("_"), None)
                 value = derive and derive(self)
@@ -988,40 +1003,63 @@ class Graph:
     def _column(self, name):
         return json.loads(self._state["columns"][name])
 
-    def _flagged(self, letter):
-        letters = letter + letter.upper()
-        return {nid for nid, flag in zip(self._ids, self._state["columns"]["flags"])
-                if flag in letters}
+    def _flagged(self, letters, exact=False):
+        """Per node, 1 when its flag is one of `letters` and otherwise 0."""
+        chosen = letters if exact else letters + letters.upper()
+        return self._state["columns"]["flags"].encode().translate(
+            bytes(chr(i) in chosen for i in range(256)))
 
-    def _derive_at(self):
-        return {nid: i for i, nid in enumerate(self._ids)}
+    def _names_flagged(self, letter):
+        from itertools import compress
+        return set(compress(self.nodes, self._flagged(letter)))
+
+    def _derive_cids(self):
+        return list(self.claims)
+
+    def _derive_rids(self):
+        return list(self.routes)
+
+    def _derive_claim_no(self):
+        return {cid: i for i, cid in enumerate(self._cids)}
 
     def _derive_found(self):
         return [tuple(e) for e in self._column("errors")]
 
     def _derive_established(self):
-        return self._flagged("e").union(self._ids[i] for i in self._column("both"))
+        both = [self._cids[i] for i in self._column("both")]
+        return self._names_flagged("e").union(both)
 
     def _derive_refuted(self):
-        return self._flagged("f")
+        return self._names_flagged("f")
 
     def _derive_invalidated(self):
-        return self._flagged("x")
+        return self._names_flagged("x")
+
+    def _derive_solver(self):
+        return _Solver(len(self.claims), *map(self._column, (
+            "target", "requires", "refuted_by", "invalidates")))
+
+    def _derive_rounds(self):
+        number = self._claim_no
+        final = {number[c] for c in self.established}
+        return [(set(inv), set(ref), final.difference(less).union(more))
+                for inv, ref, more, less in self._column("rounds")]
 
     def _derive_route_target(self):
-        return {rid: self._ids[t] if t >= 0 else r.meta.get("target")
+        cids = self._cids
+        return {rid: cids[t] if t >= 0 else r.meta.get("target")
                 for (rid, r), t in zip(self.routes.items(), self._column("target"))}
 
     def _derive_route_requires(self):
-        ids = self._ids
-        return {rid: [ids[q] for q in reqs]
+        cids = self._cids
+        return {rid: [cids[q] for q in reqs]
                 for rid, reqs in zip(self.routes, self._column("requires"))}
 
     def _derive_routes_into(self):
-        out, ids = {}, self._ids
+        out, cids = {}, self._cids
         for rid, t in zip(self.routes, self._column("target")):
             if t >= 0:
-                out.setdefault(ids[t], []).append(rid)
+                out.setdefault(cids[t], []).append(rid)
         return out
 
     def _derive_required_by(self):
@@ -1032,26 +1070,28 @@ class Graph:
         return out
 
     def _derive_invalidates_from(self):
-        ids, out = self._ids, {cid: [] for cid in self.claims}
+        cids, rids = self._cids, self._rids
+        out = {cid: [] for cid in cids}
         for c, closes in self._column("invalidates"):
-            out[ids[c]] = [ids[r] for r in closes]
+            out[cids[c]] = [rids[r] for r in closes]
         return out
 
     def _derive_refuters(self):
-        ids = self._ids
-        return {ids[c]: [ids[q] for q in by] for c, by in self._column("refuted_by")}
+        cids = self._cids
+        return {cids[c]: [cids[q] for q in by]
+                for c, by in self._column("refuted_by")}
 
     def _derive_provenance(self):
-        proven = [self._ids[i] for i in self._column("proven")]
-        return {self.route_target[rid]: rid for rid in proven}
+        rids, target = self._rids, self.route_target
+        return {target[rids[i]]: rids[i] for i in self._column("proven")}
 
     def _derive_claim_impact(self):
         return dict(zip(self.claims, self._column("claim_impact")))
 
     def _derive_obstructors(self):
-        return {self._ids[i] for i in self._column("obstructors")}
+        return {self._cids[i] for i in self._column("obstructors")}
 
-    # compile() uses these four too: they follow from the fields above
+    # compile() uses these three too: they follow from the fields above
 
     def _derive_refutes_from(self):
         out = {}
@@ -1072,26 +1112,6 @@ class Graph:
                 for rid in closes:
                     out.setdefault(rid, []).append(cid)
         return out
-
-    def _derive_solver(self):
-        at = self._at
-        target, premises = [-1] * len(at), [()] * len(at)
-        for tgt, rids in self.routes_into.items():
-            for rid in rids:
-                target[at[rid]] = at[tgt]
-        for rid, reqs in self.route_requires.items():
-            if reqs:
-                premises[at[rid]] = [at[q] for q in reqs]
-        return _Solver(
-            target, premises,
-            {at[q]: [at[c] for c in cs] for q, cs in self.refutes_from.items()},
-            {at[c]: [at[r] for r in closes]
-             for c, closes in self.invalidates_from.items() if closes})
-
-    def _derive_rounds(self):
-        final = {self._at[c] for c in self.established}
-        return [(set(inv), set(ref), final.difference(less).union(more))
-                for inv, ref, more, less in self._column("rounds")]
 
     def to_json(self, source_manifest=None):
         out = {"generated_by": "cairn build", "rg": 2, "nodes": {}, "derived": {}}
