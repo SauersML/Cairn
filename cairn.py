@@ -1562,8 +1562,8 @@ def render_tree(graph, cid, locks, depth=0, seen=None, lines=None, max_depth=6):
         lines, seen = [], set()
 
     def show(cid, depth):
-        """The claim's own lines, then what goes under it one line or one
-        nested (claim, depth) at a time."""
+        """Add this claim and its routes, yielding each premise as (claim,
+        depth) at the point where its own lines belong."""
         c = graph.claims[cid]
         ind = "  " * depth
         lockmark = " 🔒" if cid in locks else ""
