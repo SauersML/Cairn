@@ -592,9 +592,11 @@ def load_node_text(text, path, nodes, errors, relroot=REPO):
     if nid in nodes:
         errors.append(("error", "duplicate-id", f"{rel}: duplicate id {nid} (also {nodes[nid].relpath})"))
         return
-    if not meta.get("title"):
+    # (a route's title and version decide whether it may count as a proof, so
+    # they belong to route_schema_errors)
+    if kind != "route" and not meta.get("title"):
         errors.append(("error", "title", f"{rel}: missing title"))
-    if meta.get("rg") != 2:
+    if kind != "route" and meta.get("rg") != 2:
         errors.append(("error", "schema", f"{rel}: missing or unsupported schema version (want 'rg: 2')"))
     nodes[nid] = node
 
@@ -692,12 +694,86 @@ def absent_paths(repo, paths):
     return absent
 
 
-def lint_nodes(nodes, errors, repo=REPO):
+def _route_is_sound(node, claims):
+    """True exactly when route_schema_errors() finds nothing, for the price of
+    a few lookups: every compile asks this of every route."""
+    meta = node.meta
+    title, tgt, reqs = meta.get("title"), meta.get("target"), meta.get("requires")
+    try:
+        return (type(reqs) is list and tgt in claims and meta.get("rg") == 2
+                and type(title) is str and bool(title.strip())
+                and ALLOWED_KEYS["route"].issuperset(meta)
+                and all(q in claims for q in reqs) and tgt not in reqs
+                and (len(reqs) < 2 or len(set(reqs)) == len(reqs)))
+    except TypeError:            # an unhashable target or premise
+        return False
+
+
+def route_schema_errors(node, nodes):
+    """Why a route cannot count as a proof whatever the graph around it says:
+    the findings lint reports, and the reasons the solver gives."""
+    errors = []
+
+    def fail(rule, message):
+        errors.append(("error", rule, f"{node.relpath}: {message}"))
+
+    meta = node.meta
+    extra = set(meta) - ALLOWED_KEYS["route"]
+    if extra:
+        fail("unknown-key", f"unknown keys for route: {sorted(extra)}")
+    if not isinstance(meta.get("title"), str) or not meta["title"].strip():
+        fail("title", "missing or malformed title (want a nonempty string)")
+    if meta.get("rg") != 2:
+        fail("schema", "missing or unsupported schema version (want 'rg: 2')")
+    tgt, reqs = meta.get("target"), meta.get("requires")
+    if not isinstance(tgt, str) or tgt not in nodes or nodes[tgt].kind != "claim":
+        fail("target", f"target must name an existing claim, got {tgt!r}")
+    if "requires" not in meta:
+        fail("requires", "requires is mandatory (requires: [] asserts a complete direct proof)")
+    elif not isinstance(reqs, list):
+        fail("requires", "requires must be a list (use [] for a complete direct proof)")
+    if not isinstance(reqs, list):
+        return errors
+    seen = set()
+    for q in reqs:
+        if not isinstance(q, str) or not ID_RE.match(q):
+            fail("ref", f"requires: malformed id {q!r}")
+            continue
+        if q in seen:
+            fail("requires", "duplicate entries in requires")
+        seen.add(q)
+        if q not in nodes:
+            fail("ref", f"requires: unknown node {q}")
+        elif q == node.id:
+            fail("ref", "requires: self-reference")
+        elif nodes[q].kind != "claim":
+            fail("ref", f"requires: {q} is a {nodes[q].kind}, want a claim")
+    if isinstance(tgt, str) and tgt in seen:
+        fail("requires", "target appears in its own requires")
+    return errors
+
+
+def _absent_artifacts(nodes, repo):
+    """The cited artifacts that are neither there nor pinned."""
     cited = {p for node in nodes.values() if "artifacts" in node.meta
              for p in node.get_list("artifacts") if isinstance(p, str)}
     absent = absent_paths(repo, cited)
     # a <rev>:<path> entry pins a file that left the working tree
-    absent -= existing_git_objects(repo, sorted(p for p in absent if ":" in p))
+    return absent - existing_git_objects(repo, sorted(p for p in absent if ":" in p))
+
+
+def _artifact_errors(node, absent):
+    for p in node.get_list("artifacts") if "artifacts" in node.meta else ():
+        if not isinstance(p, str):
+            yield "error", "artifact", f"{node.relpath}: malformed artifact entry: {p!r}"
+        elif p in absent:
+            yield ("error", "artifact", f"{node.relpath}: artifact not found: {p} "
+                   "(want a working-tree path or a <rev>:<path> pin)")
+
+
+def lint_nodes(nodes, errors, repo=REPO):
+    claims = {nid for nid, node in nodes.items() if node.kind == "claim"}
+    absent = _absent_artifacts(nodes, repo)
     title_words = {}
 
     def words(nid):
@@ -721,15 +797,10 @@ def lint_nodes(nodes, errors, repo=REPO):
 
     for node in nodes.values():
         meta = node.meta
-        if not ALLOWED_KEYS[node.kind].issuperset(meta):
+        if node.kind == "claim" and not ALLOWED_KEYS["claim"].issuperset(meta):
             extra = set(meta) - ALLOWED_KEYS[node.kind]
             errors.append(("error", "unknown-key", f"{node.relpath}: unknown keys for {node.kind}: {sorted(extra)}"))
-        for p in node.get_list("artifacts") if "artifacts" in meta else ():
-            if not isinstance(p, str):
-                errors.append(("error", "artifact", f"{node.relpath}: malformed artifact entry: {p!r}"))
-            elif p in absent:
-                errors.append(("error", "artifact", f"{node.relpath}: artifact not found: {p} "
-                               "(want a working-tree path or a <rev>:<path> pin)"))
+        errors.extend(_artifact_errors(node, absent))
         if node.kind == "claim":
             if meta.get("root") not in (None, True, False):
                 errors.append(("error", "flag", f"{node.relpath}: root must be true/false"))
@@ -752,23 +823,13 @@ def lint_nodes(nodes, errors, repo=REPO):
                         if not why:
                             errors.append(("error", "distinct-from", f"{node.relpath}: distinct_from: {k} needs a reason"))
         else:
-            tgt = meta.get("target")
-            if not isinstance(tgt, str) or tgt not in nodes or nodes[tgt].kind != "claim":
-                errors.append(("error", "target", f"{node.relpath}: target must name an existing claim, got {tgt!r}"))
-            if "requires" not in meta:
-                errors.append(("error", "requires", f"{node.relpath}: requires is mandatory "
-                               "(requires: [] asserts a complete direct proof)"))
-            reqs = node.get_list("requires")
-            for q in reqs:
-                ref(node, "requires", q, "claim")
-            if len(reqs) != len(set(reqs)):
-                errors.append(("error", "requires", f"{node.relpath}: duplicate entries in requires"))
-            if isinstance(tgt, str) and tgt in reqs:
-                errors.append(("error", "requires", f"{node.relpath}: target appears in its own requires"))
+            if not _route_is_sound(node, claims):
+                errors.extend(route_schema_errors(node, nodes))
+                continue
+            tgt, reqs = meta["target"], meta["requires"]
             # restatement dressed as reduction: a single-prerequisite route
             # whose prerequisite reads like its target renames the problem
-            if (len(reqs) == 1 and reqs[0] in nodes and isinstance(tgt, str)
-                    and tgt in nodes):
+            if len(reqs) == 1:
                 t, u = words(reqs[0]), words(tgt)
                 shared = len(t & u)
                 if shared < 3 or shared / len(t | u) < DUP_LEXICAL:
@@ -801,11 +862,12 @@ class _Solver:
     counterfactual (`why`, `impact`, necessity) is a solve. A premise listed
     twice is waited for twice, on both sides of the count."""
 
-    def __init__(self, claims, target, premises, refuters, kills):
+    def __init__(self, claims, target, premises, refuters, kills, unsound=()):
         self.target = target          # per route: claim, -1 when unknown
         self.premises = premises      # per route: [claims]
         self.refuters = refuters      # [claim, [claims that prove it false]]
         self.kills = kills            # [claim, [routes it invalidates]]
+        self.unsound = frozenset(unsound)     # routes that never count
         self.waiting = waiting = [()] * claims      # per claim: [routes]
         for route, reqs in enumerate(premises):
             for claim in reqs:
@@ -876,7 +938,7 @@ class _Solver:
         routes, stable, rounds). `known` are the rounds of the solve with
         nothing given; a round that starts from the same invalidations is
         extended from there, and then no firing order comes back."""
-        prev_inv, prev_ref, seen, rounds = set(), set(), [], []
+        prev_inv, prev_ref, seen, rounds = set(self.unsound), set(), [], []
         for _ in range(64):
             start = next((e for i, r, e in known
                           if i == prev_inv and r == prev_ref), None)
@@ -888,6 +950,7 @@ class _Solver:
             rounds.append((prev_inv, prev_ref, est))
             refuted = {c for c, by in self.refuters if not est.isdisjoint(by)}
             inv = {r for c, routes in self.kills if c in est for r in routes}
+            inv |= self.unsound
             for claim in refuted:
                 inv.update(self.fallout[claim])
             if inv == prev_inv and refuted == prev_ref:
@@ -908,7 +971,7 @@ class Graph:
 
     # The columns of an exported state. It names no node: claims and routes
     # are numbered, each in file order.
-    STATE_FORMAT = 1
+    STATE_FORMAT = 2
     STATE_LISTS = ("roots", "goals", "frontier", "internal_open",
                    "unreachable_open", "dead_work", "detached_tops",
                    "_undecomposed")
@@ -916,6 +979,7 @@ class Graph:
         "flags",            # one letter per node: kind, status, reachability
         "target",           # per route: its claim, -1 when unknown
         "requires",         # per route: its known premises
+        "unsound",          # [route, why its file cannot count as a proof]
         "refuted_by",       # [claim, its known refuters], where there are any
         "invalidates",      # [claim, its known routes], where there are any
         "obstructors",      # claims that name anything in either field
@@ -963,16 +1027,40 @@ class Graph:
         self._cids, self._rids = cids, rids = list(claims), list(routes)
         self._claim_no = number = self._derive_claim_no()
         self._route_no = {rid: i for i, rid in enumerate(rids)}
+        # Malformed source stays visible but is never evidence: a route whose
+        # file has an error of any kind, lint's (an artifact that is gone)
+        # included, is invalid from the start. Its shape is checked here as
+        # well, because not every caller runs lint first.
+        blamed = {}
+        for severity, _, message in self.errors:
+            if severity == "error":
+                blamed.setdefault(message.split(":", 1)[0], []).append(message)
+        self.schema_invalid_routes = {}     # route -> [why]
         self.route_target, self.route_requires = {}, {}
         self.routes_into = {}     # claim -> [route ids]
         self.required_by = {}     # claim -> [route ids]
+        premises = []             # per route: its premises that are claims
         for rid, r in routes.items():
-            tgt = self.route_target[rid] = r.meta.get("target")
-            reqs = self.route_requires[rid] = [q for q in r.get_list("requires")
-                                               if q in claims]
-            if isinstance(tgt, str) and tgt in claims:
+            tgt = r.meta.get("target")
+            if _route_is_sound(r, claims):
+                reqs = known = r.meta["requires"]
+                why = blamed.get(r.relpath) if blamed else None
+            else:
+                # All declared premises are kept, for without the unknown ones
+                # an unfinished implication reads like a proof.
+                reqs = r.get_list("requires")
+                known = [q for q in reqs if isinstance(q, str) and q in claims]
+                why = blamed.get(r.relpath, [])
+                why = why + [m for _, _, m in route_schema_errors(r, self.nodes)
+                             if m not in why]
+                tgt = tgt if isinstance(tgt, str) else None
+            if why:
+                self.schema_invalid_routes[rid] = why
+            self.route_target[rid], self.route_requires[rid] = tgt, list(reqs)
+            premises.append(known)
+            if tgt in claims:
                 self.routes_into.setdefault(tgt, []).append(rid)
-            for q in reqs:
+            for q in known:
                 self.required_by.setdefault(q, []).append(rid)
         self.invalidates_from, self._refuters = {}, {}
         # claims that could close a route or another claim, were they
@@ -989,12 +1077,12 @@ class Graph:
         self.refutes_from = self._derive_refutes_from()
         self._solver = _Solver(
             len(claims),
-            [number[tgt] if isinstance(tgt, str) and tgt in claims else -1
-             for tgt in self.route_target.values()],
-            [[number[q] for q in reqs] for reqs in self.route_requires.values()],
+            [number.get(tgt, -1) for tgt in self.route_target.values()],
+            [[number[q] for q in reqs] for reqs in premises],
             [[number[c], [number[q] for q in by]] for c, by in self._refuters.items()],
             [[number[c], [self._route_no[r] for r in closes]]
-             for c, closes in self.invalidates_from.items() if closes])
+             for c, closes in self.invalidates_from.items() if closes],
+            [self._route_no[rid] for rid in self.schema_invalid_routes])
 
         est, refuted, inv, fired, stable, rounds = self._solver.solve()
         # A counterfactual almost always leaves these early rounds as they
@@ -1034,6 +1122,8 @@ class Graph:
         # a route already killed by an obstruction or a refuted premise is not.
         for cid in sorted(refuted):
             for rid in self.routes_into.get(cid, []):
+                if rid in self.schema_invalid_routes:
+                    continue
                 reqs = self.route_requires[rid]
                 if (not self.invalidated_by.get(rid)
                         and not any(q in refuted for q in reqs)
@@ -1106,6 +1196,9 @@ class Graph:
         if nid in self.established:
             rid = self.provenance.get(nid)
             return [f"via route {rid}"] if rid is not None else []
+        if nid in self.schema_invalid_routes:
+            return ["schema-invalid route: " + why
+                    for why in self.schema_invalid_routes[nid]]
         reasons = [f"invalidated by established claim {c}"
                    for c in self.invalidated_by.get(nid, ())]
         tgt = self.route_target[nid]
@@ -1180,6 +1273,8 @@ class Graph:
         final = {number[c] for c in est}
         columns = {
             "target": solver.target, "requires": solver.premises,
+            "unsound": [[self._route_no[rid], why] for rid, why
+                        in self.schema_invalid_routes.items()],
             "refuted_by": solver.refuters, "invalidates": solver.kills,
             "obstructors": sorted(number[c] for c in self._obstructors),
             "proven": [self._route_no[rid] for rid in self.provenance.values()],
@@ -1296,7 +1391,8 @@ class Graph:
 
     def _derive_solver(self):
         return _Solver(len(self.claims), *map(self._column, (
-            "target", "requires", "refuted_by", "invalidates")))
+            "target", "requires", "refuted_by", "invalidates")),
+            [route for route, _ in self._column("unsound")])
 
     def _derive_rounds(self):
         number = self._claim_no
@@ -1305,14 +1401,22 @@ class Graph:
                 for inv, ref, more, less in self._column("rounds")]
 
     def _derive_route_target(self):
-        cids = self._cids
-        return {rid: cids[t] if t >= 0 else r.meta.get("target")
-                for (rid, r), t in zip(self.routes.items(), self._column("target"))}
+        cids, out = self._cids, {}
+        for (rid, r), t in zip(self.routes.items(), self._column("target")):
+            tgt = cids[t] if t >= 0 else r.meta.get("target")
+            out[rid] = tgt if isinstance(tgt, str) else None
+        return out
 
     def _derive_route_requires(self):
         cids = self._cids
-        return {rid: [cids[q] for q in reqs]
-                for rid, reqs in zip(self.routes, self._column("requires"))}
+        out = {rid: [cids[q] for q in reqs]
+               for rid, reqs in zip(self.routes, self._column("requires"))}
+        for rid in self.schema_invalid_routes:      # as declared, not as known
+            out[rid] = list(self.routes[rid].get_list("requires"))
+        return out
+
+    def _derive_schema_invalid_routes(self):
+        return {self._rids[route]: why for route, why in self._column("unsound")}
 
     def _derive_routes_into(self):
         out, cids = {}, self._cids
@@ -1322,10 +1426,10 @@ class Graph:
         return out
 
     def _derive_required_by(self):
-        out = {}
-        for rid, reqs in self.route_requires.items():
+        out, cids = {}, self._cids
+        for rid, reqs in zip(self.routes, self._column("requires")):
             for q in reqs:
-                out.setdefault(q, []).append(rid)
+                out.setdefault(cids[q], []).append(rid)
         return out
 
     def _derive_invalidates_from(self):
@@ -2118,7 +2222,8 @@ def _publish(index, shared, building):
     base = index if whole else shared
     if base:
         out.content, out.derived = base.content, base.derived
-        out.solve, out.parts["state"] = base.solve, base.parts["state"]
+        out.lint, out.solve = base.lint, base.solve
+        out.parts["state"] = base.parts["state"]
     # clones hold the old log by name; give them a day to move on
     out.save(building.directory, 86400)
     parent, now = os.path.dirname(building.directory), time.time()
@@ -2177,8 +2282,8 @@ def _restore(index, nodes, errors, repo):
             for node in nodes.values():
                 node.status, node.reachable = None, False
                 node.status_reasons, node.blocked_on = [], []
-    if graph is None:
-        graph = Graph(nodes, [], repo)
+    if graph is None:            # with what lint found: it disables routes
+        graph = Graph(nodes, list(errors), repo)
     graph.errors[:] = errors + index.solve
     return graph
 
@@ -2307,6 +2412,8 @@ def _compile_cached(research_dir, repo, use_cache, started):
         lock.beat()
     if not base and shared and shared.derived and shared.content == index.content:
         base = shared
+    if base and base.lint != lint:   # an artifact came or went: routes that
+        base = None                  # cite it change sides with it
     if base and use_cache:
         solve = base.solve
         graph = _restore(base, nodes, errors, repo)
@@ -7570,16 +7677,25 @@ def changed_research_files():
     return GitStatus().changed
 
 
-# What Graph derives anything from. A node whose other lines changed — title,
+# What Graph derives anything from. A claim whose other lines changed — title,
 # body, artifacts — leaves every status in the graph as it was.
 SOLVED_KEYS = ("kind", "target", "requires", "invalidates", "refuted_by",
                "root", "goal")
 
 
+def _well_formed(route):
+    """The rest of what decides whether a route may count as a proof."""
+    title = route.meta.get("title")
+    return (isinstance(title, str) and bool(title.strip()), route.meta.get("rg") == 2,
+            ALLOWED_KEYS["route"].issuperset(route.meta),
+            repr(route.meta.get("artifacts")))
+
+
 def _same_relations(a, b):
     # repr, because 1 == True but only one of them marks a root
-    return b is not None and all(
+    return (b is not None and all(
         repr(a.meta.get(k)) == repr(b.meta.get(k)) for k in SOLVED_KEYS)
+        and (a.kind != "route" or _well_formed(a) == _well_formed(b)))
 
 
 def _unsolved(node):
@@ -7605,7 +7721,12 @@ def _baseline(current, kept, fetched):
     # The order of the files, not of the ids ("a-b.md" < "a.md"): the first
     # route to establish a claim is the one that gets the credit.
     nodes = dict(sorted(nodes.items(), key=lambda item: item[0] + ".md"))
-    errors = []
+    # The solver sees a route's shape for itself; a missing artifact it has to
+    # be told. Of the nodes kept, lint has already said so.
+    absent, kept = _absent_artifacts(fetched, REPO), set(kept)
+    errors = [e for node in fetched.values() for e in _artifact_errors(node, absent)]
+    errors += [e for nid, whys in current.schema_invalid_routes.items() if nid in kept
+               for e in current.compile_errors if e[1] == "artifact" and e[2] in whys]
     graph = Graph(nodes, errors, REPO)
     graph.compile_errors, graph.source_manifest = list(errors), None
     graph.cache_hit = False

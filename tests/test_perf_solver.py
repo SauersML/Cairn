@@ -21,7 +21,7 @@ SPEC.loader.exec_module(cairn)
 FIELDS = """routes_into required_by invalidated_by refuted_by route_target
     route_requires invalidates_from refutes_from established refuted invalidated
     provenance roots goals frontier internal_open claim_impact unreachable_open
-    dead_work detached_tops""".split()
+    dead_work detached_tops schema_invalid_routes""".split()
 
 
 def claim(nid, **meta):
@@ -66,16 +66,20 @@ def random_metas(rng, kind=None):
         pool = cids[at + 1:] if acyclic else cids
         reqs = [rng.choice(pool) for _ in range(rng.choice((0, 0, 1, 1, 2, 3)))] if pool else []
         target = cids[at]
-        if kind == "malformed" and rng.random() < .25:
+        if kind != "malformed":     # a repeated premise, or the target, makes it so
+            reqs = [q for q in dict.fromkeys(reqs) if q != target]
+        elif rng.random() < .25:
             target = rng.choice((target, "ghost", None, 5, rid))
             reqs = rng.choice((reqs + ["ghost"], [rid] + reqs, None, cids[0], 7))
         metas.append(route(rid, target, reqs))
+        if kind == "malformed" and rng.random() < .1:
+            metas[-1].update(rng.choice(({"title": " "}, {"rg": 1}, {"status": "OPEN"})))
     rng.shuffle(metas)
     return metas
 
 
 class Naive:
-    """What compile() derived before, from the metadata alone."""
+    """What compile() derives, from the metadata alone, by plain sweeps."""
 
     def __init__(self, metas):
         def listed(m, key):
@@ -91,11 +95,17 @@ class Naive:
         self.refuters = {c: [q for q in listed(m, "refuted_by") if q in self.claims]
                          for c, m in self.claims.items()}
         self.into = {c: [r for r in self.routes if self.target[r] == c] for c in self.claims}
+        self.unsound = {r for r, m in self.routes.items() if not (
+            isinstance(m["requires"], list) and self.target[r] in self.claims
+            and self.requires[r] == m["requires"]
+            and len(set(m["requires"])) == len(m["requires"])
+            and self.target[r] not in m["requires"]
+            and m["title"].strip() and m["rg"] == 2 and "status" not in m)}
         self.est, self.ref, self.inv, self.prov, self.stable = self.solve()
         self.live = {c: [r for r in rs if r not in self.inv] for c, rs in self.into.items()}
 
     def solve(self, forced=frozenset()):
-        prev_inv, prev_ref, seen = set(), set(), []
+        prev_inv, prev_ref, seen = set(self.unsound), set(), []
         for _ in range(64):
             est, prov, changed = set(forced) - prev_ref, {}, True
             while changed:
@@ -110,7 +120,8 @@ class Naive:
                         changed = True
             ref = {c for c, by in self.refuters.items() if any(q in est for q in by)}
             inv = {r for c in est & set(self.kills) for r in self.kills[c]}
-            inv |= {r for r in self.routes
+            inv |= self.unsound | {
+                    r for r in self.routes
                     if self.target[r] in ref or any(q in ref for q in self.requires[r])}
             if inv == prev_inv and ref == prev_ref:
                 return est, ref, inv, prov, True
@@ -192,6 +203,7 @@ class RandomGraphs(unittest.TestCase):
                 (graph.established, graph.refuted, graph.invalidated),
                 (naive.est, naive.ref, naive.inv))
             self.assertEqual(list(graph.provenance.items()), list(naive.prov.items()))
+            self.assertEqual(set(graph.schema_invalid_routes), naive.unsound)
             self.assertEqual(naive.stable, not any(
                 rule == "stratification" for _, rule, _ in graph.errors))
         self.assertGreater(unstable, 5)      # the case is actually exercised
@@ -360,7 +372,7 @@ class DeepGraphs(unittest.TestCase):
 class CycleTests(unittest.TestCase):
     def test_every_ring_follows_live_routes_and_equivalences_are_not_rings(self):
         found = 0
-        for seed in range(150):
+        for seed in range(300):
             graph = build(random_metas(random.Random(seed)))
             rings = [m.split(": ")[1].split(" -> ") for _, rule, m in graph.errors
                      if rule == "cycle"]
