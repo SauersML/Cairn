@@ -148,10 +148,13 @@ and `research/FRONTIER.md` (human dashboard, regenerated every run).
 Parsed files and the solved graph are cached in `.cairn/cache/`: `nodes.idx`
 is the index every command reads, `nodes-*.dat` the log of parsed files behind
 it. Any command brings the cache up to date, reading only the files that
-changed; `check` lints and solves afresh every time. A new clone starts from
-what another clone has parsed (kept in the program's state directory). All of
-it, `.cairn/cache/` included, may be deleted at any time: a damaged or missing
-cache only costs time.
+changed; `check` lints and solves afresh every time. A new clone or worktree
+starts from what another one has parsed and indexed for search, matched by git
+blob and Cairn version (kept in the program's state directory). When several
+start at once, one does the work and the others wait for it: they say so, they
+wait five minutes at most, and if the one at work is killed the next takes over.
+All of it, `.cairn/cache/` included, may be deleted at any time: a damaged or
+missing cache only costs time.
 
 ## The CLI
 
@@ -490,6 +493,13 @@ smoke test.)
   restricted YAML frontmatter, JSON out).
 
 ## Changes
+
+**2.14.2** — the first command in a new checkout is cheap: it takes over the
+parses and search indexes of another checkout, and the very first one parses in
+parts, in less memory. `check` says when an error in a route's file switches the
+route off and which claims change status by that. A web address under
+`artifacts:`, and a pin that a shallow clone does not have, get messages of
+their own.
 
 **2.14.1** — `check` looks for similar established claims for the first ten new
 open claims only, and for none when more than 200 files changed. It says how

@@ -258,7 +258,7 @@ class RepositoryTests(unittest.TestCase):
         self.commit()
         self.claim("edited", body="new")
         (self.research / "gone.md").unlink()
-        self.git("rm", "-q", "--cached", "research/uncached.md")
+        self.git("update-index", "--force-remove", "research/uncached.md")
         self.claim("staged", body="new")
         self.git("add", "research/staged.md")
         self.git("mv", "research/old-name.md", "research/new-name.md")
@@ -441,6 +441,45 @@ class RepositoryTests(unittest.TestCase):
                 payload, n = check("--json", "--all-hints")
                 self.assertEqual(400, n)
                 self.assertEqual(0, json.loads(payload)["compose_hints_omitted"])
+
+
+    def test_check_says_what_an_error_in_a_route_file_costs(self):
+        self.claim("goal", "root: true\n")
+        self.claim("lemma")
+        self.route("goal-proof", "goal", "lemma")
+        self.node("lemma-proof", "kind: route\ntitle: a route\ntarget: lemma\n"
+                                 "requires: []\nartifacts: [https://example.org/a.pdf]\n")
+        self.route("lost", "goal", "nowhere")
+        self.git("init", "-q")
+        self.commit()
+        cairn, out = load_cairn(self.root), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = cairn.cmd_check(cairn._plain_args(["check"]))
+        self.assertEqual(cairn.EXIT_INVALID, code)
+        said = out.getvalue()
+        self.assertIn("put the web address into the text", said)
+        self.assertIn("research/lemma-proof.md: the error in this file switches the route "
+                      "off, it does not count as a proof; 2 claim(s) change status by "
+                      "that: goal, lemma", said)
+        self.assertIn("research/lost.md: the error in this file switches the route off, "
+                      "it does not count as a proof\n", said)
+
+    def test_a_pin_missing_from_a_shallow_clone_is_not_called_wrong(self):
+        self.claim("one", "root: true\n")
+        self.git("init", "-q")
+        self.commit()
+        old = self.git("rev-parse", "HEAD").strip()
+        self.claim("one", f"root: true\nartifacts: [{old}:research/one.md]\n")
+        self.commit()
+        with tempfile.TemporaryDirectory() as tmp:
+            for depth, want in (([], []), (["--depth", "1"], ["not in this clone"])):
+                copy = os.path.join(os.path.realpath(tmp), f"copy{len(depth)}")
+                self.git("clone", "-q", *depth, "file://" + str(self.root), copy)
+                cairn = load_cairn(Path(copy))
+                errors = cairn.compile_graph()[1]
+                self.assertEqual(len(want), len(errors))
+                for text, error in zip(want, errors):
+                    self.assertIn(text, error[2])
 
 
 class SourceTests(unittest.TestCase):

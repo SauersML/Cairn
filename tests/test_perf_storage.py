@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """The compile cache may change how fast an answer comes, never the answer."""
+import contextlib
 import copy
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -9,6 +11,7 @@ import random
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -398,6 +401,39 @@ class DamageTests(Project):
         self.assertIn("cache_error", self.cairn.TELEMETRY_EXTRA)
         self.assertEqual(picture(got), picture(self.check_and_return()))
 
+    def test_a_first_compile_holds_few_pages_at_a_time(self):
+        self.seed_graph()
+        for i in range(40):
+            write(self.root, f"c{i}", body=f"Statement ∀{i}. " * 50)
+        self.cairn.SPILL_BYTES, held = 4000, []
+        spill = self.cairn._Index.spill
+
+        def watched(index, directory, records, parsed):
+            held.append(sum(len(b) for _, b in index.fresh.values()))
+            spill(index, directory, records, parsed)
+        with mock.patch.object(self.cairn._Index, "spill", watched):
+            self.check_same()
+        self.assertGreater(len(held), 5)
+        self.assertLess(max(held), 6000)
+        self.assertEqual(len(list(self.cache.glob("nodes-*.dat"))), 1)
+        self.assertTrue(self.hit())
+        self.check_same()
+        # The disk fills up on the way: slower, not wrong, and no half a log.
+        for path in self.cache.iterdir():
+            path.unlink()
+        write_, calls = os.write, []
+
+        def filling(fd, data):
+            calls.append(1)
+            if len(calls) > 3:
+                raise OSError(28, "No space left on device")
+            return write_(fd, data)
+        with mock.patch.object(self.cairn.os, "write", filling):
+            got = self.cairn.compile_graph()
+        self.assertEqual(picture(got), picture(self.check_and_return()))
+        del got
+        self.assertEqual(list(self.cache.glob("nodes*")), [])
+
     def check_and_return(self):
         return self.cairn.compile_graph(reuse_parses=False)
 
@@ -525,6 +561,96 @@ class CloneTests(Project):
             self.assertEqual(self.files_read(cairn), [])
 
 
+    CHECKOUT = """if True:
+        import importlib.util, os, sys, time
+        spec = importlib.util.spec_from_file_location("c", sys.argv[1])
+        c = importlib.util.module_from_spec(spec); spec.loader.exec_module(c)
+        c.SEED_MIN, c.SPILL_BYTES, read, stop = 1, 2000, [], int(sys.argv[2])
+        source = c._read_source
+        def counted(path):
+            if len(read) == stop:
+                print("halfway", flush=True)
+                time.sleep(600)
+            read.append(path)
+            return source(path)
+        c._read_source = counted
+        graph = c.compile_graph()[0]
+        print(len(read), len(graph.established), len(graph.nodes),
+              len(graph.nodes["c7"].body), c.TELEMETRY_EXTRA.get("cache_error"))
+        """
+
+    def start(self, root, stop=-1):
+        env = {**os.environ, "CAIRN_ROOT": str(root), "CAIRN_STATE": str(self.shared)}
+        process = subprocess.Popen(
+            [sys.executable, "-c", self.CHECKOUT, str(ROOT / "cairn.py"), str(stop)],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.stderr.close)
+        return process
+
+    def fleet(self, n):
+        for i in range(120):
+            write(self.root, f"c{i}", body=f"Statement {i}. " * 20)
+        self.git("add", "research")
+        self.git("commit", "-qm", "more")
+        return [self.clone(f"worker-{i}")[0] for i in range(n)]
+
+    def answer(self, process):
+        out, err = process.communicate(timeout=120)
+        self.assertEqual(0, process.returncode, err)
+        read, *rest = out.split()
+        self.assertEqual(rest, ["1", "125", str(len("Statement 7. " * 20)), "None"], err)
+        return int(read)
+
+    def test_checkouts_that_start_together_parse_the_project_once(self):
+        crowd = [self.start(root) for root in self.fleet(4)]
+        self.assertEqual(sorted(map(self.answer, crowd)), [0, 0, 0, 125])
+
+    def test_a_builder_killed_halfway_leaves_the_work_to_the_next(self):
+        first, second, third = self.fleet(3)
+        doomed = self.start(first, stop=60)
+        self.assertEqual("halfway\n", doomed.stdout.readline())
+        waiting = self.start(second)
+        time.sleep(0.5)
+        self.assertIsNone(waiting.poll())       # it lets the first one work
+        doomed.kill()
+        doomed.wait()
+        self.assertEqual(self.answer(waiting), 125)
+        self.assertEqual(self.answer(self.start(third)), 0)
+        # and the checkout it happened in is none the worse
+        self.assertEqual(self.answer(self.start(first)), 0)
+
+    def test_checkouts_share_the_text_indexes_of_what_is_committed(self):
+        first, second = self.fleet(2)
+        write(second, "c3", body="Only here: zebra stripes.")
+
+        def ask(root, cairn):
+            cairn.TEXT_SCAN = 3
+            graph = cairn.compile_graph()[0]
+            ids = ["c1", "c2", "c3"]
+            return [
+                cairn._search(graph, ["statement 7", "zebra"], 5, False),
+                [(s, n.id) for s, n in cairn.similar_nodes("c1 c12", graph.nodes)],
+                cairn.nearest_established(graph, ids, floor=0.01),
+                cairn.duplicate_findings(graph, only_ids=ids)]
+        for root in (first, second):
+            cairn = load_cairn(root, self.shared)
+            cairn.SEED_MIN = 1
+            with mock.patch.object(cairn, "_index_words", wraps=cairn._index_words) as words, \
+                    mock.patch.object(cairn, "_index_pairs", wraps=cairn._index_pairs) as pairs:
+                got = ask(root, cairn)
+            sizes = [len(c.args[0]) for c in words.call_args_list + pairs.call_args_list]
+            self.assertEqual([125, 125, 123] if root == first else [], sorted(
+                sizes, reverse=True))
+            alone = load_cairn(root, self.base / f"alone-{root.name}")
+            for path in (root / ".cairn" / "cache").iterdir():
+                path.unlink()
+            alone._text_segments = (
+                lambda name, keys, *_, **__: ([], list(range(len(keys)))))
+            self.assertEqual(ask(root, alone), got)
+        self.assertEqual(3, len(list(self.shared.glob("graph/*/text-*.sqlite3"))))
+
+
 class WriteTests(Project):
     def test_write_atomic(self):
         path = self.root / "out.txt"
@@ -609,6 +735,21 @@ class CrowdTests(Project):
         write(self.root, "left", body="Edited meanwhile.")
         self.check_same()
         self.assertTrue(self.hit())
+        holder.release()
+
+    def test_nobody_waits_for_ever_for_a_slow_refresher(self):
+        self.seed_graph()
+        self.check_same()
+        holder = self.cairn._RefreshLock(str(self.cache))
+        self.assertTrue(holder.take())      # alive and well, and in no hurry
+        write(self.root, "left", body="Edited meanwhile.")
+        before = sorted(p.name for p in self.cache.iterdir())
+        self.cairn.LOCK_LIMIT, said = 0.3, io.StringIO()
+        with contextlib.redirect_stderr(said):
+            self.assertEqual("Edited meanwhile.",
+                             self.cairn.compile_graph()[0].nodes["left"].body)
+        self.assertIn("going on without the shared index", said.getvalue())
+        self.assertEqual(before, sorted(p.name for p in self.cache.iterdir()))
         holder.release()
 
 

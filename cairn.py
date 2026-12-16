@@ -295,7 +295,7 @@ NON_NODE_FILES = {"README.md", "FRONTIER.md"}
 KINDS = ("claim", "route")
 CACHE_FORMAT = 3
 
-__version__ = "2.14.1"
+__version__ = "2.14.2"
 
 EXIT_OK, EXIT_DUP, EXIT_LEASE, EXIT_INVALID, EXIT_USAGE = 0, 2, 3, 4, 64
 
@@ -768,13 +768,33 @@ def _absent_artifacts(nodes, repo):
     return absent - existing_git_objects(repo, sorted(p for p in absent if ":" in p))
 
 
+_SHALLOW = {}      # repo -> has it only the latest part of its history?
+
+
+def _is_shallow(repo):
+    if repo not in _SHALLOW:
+        _SHALLOW[repo] = _git("rev-parse", "--is-shallow-repository"
+                              ).stdout.strip() == "true"
+    return _SHALLOW[repo]
+
+
+def _artifact_message(node, p, repo=REPO):
+    if "://" in p:
+        return (f"{node.relpath}: artifact not found: {p} (artifacts takes "
+                "paths only: put the web address into the text)")
+    if ":" in p and _is_shallow(repo):
+        return (f"{node.relpath}: artifact not in this clone: {p} (it has only "
+                "part of the history: `git fetch --unshallow`)")
+    return (f"{node.relpath}: artifact not found: {p} "
+            "(want a working-tree path or a <rev>:<path> pin)")
+
+
 def _artifact_errors(node, absent):
     for p in node.get_list("artifacts") if "artifacts" in node.meta else ():
         if not isinstance(p, str):
             yield "error", "artifact", f"{node.relpath}: malformed artifact entry: {p!r}"
         elif p in absent:
-            yield ("error", "artifact", f"{node.relpath}: artifact not found: {p} "
-                   "(want a working-tree path or a <rev>:<path> pin)")
+            yield "error", "artifact", _artifact_message(node, p)
 
 
 def lint_nodes(nodes, errors, repo=REPO):
@@ -1191,6 +1211,33 @@ class Graph:
         self._cycle_check()
         self.errors.extend(found)
 
+    def switched_off(self, limit):
+        """What the errors in route files cost: ([(route, claims with another
+        status than if it counted)] for the first `limit` such routes, the
+        claims for all of them together). None in place of the claims when the
+        file does not say which claims the route leads from and to."""
+        solver, off = self._solver, sorted(self.schema_invalid_routes)
+        number, names = self._claim_no, self._cids
+        est = {number[c] for c in self.established}
+        refuted = {number[c] for c in self.refuted}
+
+        def readable(rid):
+            return (isinstance(self.routes[rid].meta.get("requires"), list)
+                    and isinstance(self.route_target[rid], str)
+                    and all(isinstance(q, str) and q in self.claims for q in
+                            [self.route_target[rid], *self.route_requires[rid]]))
+
+        def cost(rids):
+            kept = solver.unsound
+            solver.unsound = kept - {self._route_no[rid] for rid in rids}
+            try:
+                est2, refuted2 = solver.solve()[:2]
+            finally:
+                solver.unsound = kept
+            return sorted(names[i] for i in (est ^ est2) | (refuted ^ refuted2))
+        return ([(rid, cost([rid]) if readable(rid) else None) for rid in off[:limit]],
+                cost(filter(readable, off)))
+
     def _blocked_on(self, rid):
         return [q for q in self.route_requires[rid] if q not in self.established]
 
@@ -1527,7 +1574,9 @@ class Graph:
 
 SEED_MIN = 200          # files to parse before asking git and <shared>/graph
 BULK_STAT_MIN = 3000    # files before one bulk stat pays for loading ctypes
-LOCK_PATIENCE = 15.0    # seconds without a sign of life from a refresher
+SPILL_BYTES = 8 << 20   # of parsed text to hold before it goes into a log
+LOCK_PATIENCE = 60.0    # seconds without a sign of life from a refresher
+LOCK_LIMIT = 300.0      # seconds to wait for one that is alive but slow
 # Per-file integer columns. m* and b* locate frontmatter and body in a log.
 _INTS = (("mtime", "q"), ("size", "Q"), ("ino", "Q"),
          ("moff", "Q"), ("boff", "Q"), ("mlen", "I"), ("blen", "I"),
@@ -1690,7 +1739,8 @@ class _Index:
         self.lint, self.solve, self.watch, self.derived = [], [], None, False
         self.scan = None     # the listing this is a picture of, if exact
         self.fresh = {}      # row -> (frontmatter, body) not in any log yet
-        self.committed = {}  # the same, for files that are exactly git blobs
+        self.committed = set()   # rows just parsed that are exactly git blobs
+        self.made = None     # a log nobody but this index knows of yet
         if path is None:
             return
         self.directory = os.path.dirname(path)
@@ -1920,57 +1970,107 @@ class _Index:
         elif hasattr(graph, "export_state"):
             self.parts["state"] = _dumps(graph.export_state()).encode()
 
+    def append(self, directory, pairs, log=None):
+        """Write {row: (frontmatter, body)} to the end of log number `log`, or
+        to a new log. Returns (its number, {row: the first seven fields of its
+        record}). Appends land whole, whoever else is appending."""
+        path, flags = None, os.O_WRONLY | os.O_APPEND
+        if log is None:
+            path = os.path.join(directory,
+                                f"nodes-{os.getpid():x}-{time.time_ns():x}.dat")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        # frontmatter first: it is what gets read in bulk
+        blob = b"".join([m for m, _ in pairs.values()]
+                        + [b for _, b in pairs.values()])
+        fd = os.open(path or self.logs[log].path, flags, 0o666)
+        try:
+            left = memoryview(blob)
+            while left:
+                left = left[os.write(fd, left):]
+            at = os.lseek(fd, 0, os.SEEK_CUR) - len(blob)
+        except OSError:              # a full disk needs no half a log
+            if path:
+                os.unlink(path)
+            raise
+        finally:
+            os.close(fd)
+        if path:
+            log, self.made = len(self.logs), path
+            self.logs.append(_Log(path))
+        spots = []
+        for which in (0, 1):
+            for pair in pairs.values():
+                data = pair[which]
+                spots.append((at, len(data), zlib.crc32(data)))
+                at += len(data)
+        return log, {row: (*(x for both in zip(m, b) for x in both), log)
+                     for row, m, b in zip(pairs, spots, spots[len(pairs):])}
+
+    def own_log(self, directory):
+        return next((i for i, log in enumerate(self.logs)
+                     if os.path.dirname(log.path) == directory), None)
+
+    def spill(self, directory, records, parsed):
+        """Log what has been parsed so far and let go of the text. Otherwise a
+        first compile holds the whole project in memory, three times over."""
+        _, spots = self.append(directory, self.fresh, self.own_log(directory))
+        for row, spot in spots.items():
+            records[row] = spot + records[row][7:]
+            node = parsed[row]
+            node._src, node._row = self, row
+            del node.body            # read back from the log when asked for
+        self.fresh = {}
+
+    def keep(self, directory, pairs, log):
+        """append(), for rows already in the table."""
+        log, spots = self.append(directory, pairs, log)
+        columns = [self.ints(name) for name, _ in _INTS[3:]]
+        for row, spot in spots.items():
+            for column, value in zip(columns, spot):
+                column[row] = value
+        return log
+
+    def in_parts(self, rows):
+        """{row: (frontmatter, body)} of logged rows, some at a time."""
+        mlen, blen, part, size = self.ints("mlen"), self.ints("blen"), [], 0
+        for n, row in enumerate(rows, 1):
+            part.append(row)
+            size += mlen[row] + blen[row]
+            if size > SPILL_BYTES or n == len(rows):
+                metas, bodies = dict(self.read(part, "m")), dict(self.read(part, "b"))
+                if None in metas.values() or None in bodies.values():
+                    raise ValueError("damaged log")
+                yield {row: (metas[row], bodies[row]) for row in part}
+                part, size = [], 0
+
+    def abandon(self):
+        """This index was not saved, so nobody will look for its log."""
+        if self.made:
+            try:
+                os.unlink(self.made)
+            except OSError:
+                pass
+
     def save(self, directory, spare_age):
         """Log what is fresh, then point a new index at it. Safe against any
         number of processes doing the same: appends land whole, records are
         checksummed, and the index changes hands in one rename."""
         self.directory = directory
         logs, sizes = self.ints("log"), (self.ints("mlen"), self.ints("blen"))
-        mine = next((i for i, log in enumerate(self.logs)
-                     if os.path.dirname(log.path) == directory), None)
-        fresh, retired = dict(self.fresh), None
+        mine, retired = self.own_log(directory), None
         if mine is not None:
             rows = [row for row, log in enumerate(logs) if log == mine]
             live = sum(sizes[0][row] + sizes[1][row] for row in rows)
             if os.fstat(self.logs[mine].fd).st_size > 2 * live + (16 << 20):
-                metas = dict(self.read(rows, "m"))      # mostly dead: rewrite
-                bodies = dict(self.read(rows, "b"))
-                if None in metas.values() or None in bodies.values():
+                retired, mine = self.logs[mine].path, None   # mostly dead: rewrite
+                try:
+                    for pairs in self.in_parts(rows):
+                        mine = self.keep(directory, pairs, mine)
+                except ValueError:
                     os.unlink(os.path.join(directory, "nodes.idx"))
-                    raise ValueError("damaged log")
-                fresh.update((row, (metas[row], bodies[row])) for row in rows)
-                retired, mine = self.logs[mine].path, None
-        if fresh:
-            if mine is None:
-                path = os.path.join(
-                    directory, f"nodes-{os.getpid():x}-{time.time_ns():x}.dat")
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-            else:
-                path = self.logs[mine].path
-                flags = os.O_WRONLY | os.O_APPEND
-            # frontmatter first: it is what gets read in bulk
-            blob = b"".join([m for m, _ in fresh.values()]
-                            + [b for _, b in fresh.values()])
-            fd = os.open(path, flags, 0o666)
-            try:
-                left = memoryview(blob)
-                while left:
-                    left = left[os.write(fd, left):]
-                at = os.lseek(fd, 0, os.SEEK_CUR) - len(blob)
-            finally:
-                os.close(fd)
-            if mine is None:
-                mine = len(self.logs)
-                self.logs.append(_Log(path))
-            for which, column in enumerate("mb"):
-                offs, lens, crcs = (self.ints(column + c)
-                                    for c in ("off", "len", "crc"))
-                for row, pair in fresh.items():
-                    offs[row], lens[row] = at, len(pair[which])
-                    crcs[row] = zlib.crc32(pair[which])
-                    at += len(pair[which])
-            for row in fresh:
-                logs[row] = mine
+                    raise
+        if self.fresh:
+            self.keep(directory, self.fresh, mine)
             self.fresh = {}
         used = sorted(set(logs) - {_NO_LOG})
         renumber = bytearray(range(256))
@@ -1996,6 +2096,7 @@ class _Index:
                           os.fstat(self.logs[i].fd).st_size) for i in used]}
         _replace_file(os.path.join(directory, "nodes.idx"),
                       b"".join([_dumps(head).encode(), b"\n", *parts.values()]))
+        self.made = None
         keep = {os.path.basename(self.logs[i].path) for i in used}
         _sweep(directory, keep, spare_age, retired)
 
@@ -2033,6 +2134,10 @@ def _sweep(directory, keep, spare_age, retired=None):
             pass
 
 
+def _say(message):
+    print("cairn: " + message, file=sys.stderr, flush=True)
+
+
 class _RefreshLock:
     """Keeps a crowd that finds the cache stale from all doing the same work.
     Only a courtesy: every write is safe without it, the kernel drops it when
@@ -2063,22 +2168,32 @@ class _RefreshLock:
         return not self.busy
 
     def wait(self):
-        """Until the holder is done, or seems to be hung or stopped."""
-        started = time.monotonic()
+        """Until the holder is done: True. False when it seems to be hung or
+        stopped, or takes longer than anybody should be kept waiting; in the
+        second case it is still `busy`, and what we find is ours alone."""
+        started, told = time.monotonic(), False
         while True:
             time.sleep(0.02)
             self.beat()
             try:       # shared: a released crowd must not queue for it again
                 fcntl.flock(self.fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 fcntl.flock(self.fd, fcntl.LOCK_UN)
-                return
+                return True
             except OSError:
                 pass
+            waited = time.monotonic() - started
             quiet = time.time() - os.fstat(self.fd).st_mtime
-            if (time.monotonic() - started > 1
-                    and not -1 < quiet < LOCK_PATIENCE):
+            if waited > 1 and not -1 < quiet < LOCK_PATIENCE:
                 self.busy = False
-                return
+                return False
+            if waited > LOCK_LIMIT:
+                _say(f"it is not done after {LOCK_LIMIT:.0f} s; going on "
+                     "without the shared index")
+                return False
+            if waited > 2 and not told:
+                told = True
+                _say("another process is indexing this project; waiting for "
+                     f"its result (at most {LOCK_LIMIT:.0f} s)")
 
     def beat(self):
         if self.held:
@@ -2176,7 +2291,8 @@ def _seed(scan, todo, blobs, lock):
         building = building or _RefreshLock(directory, above=lock)
         if building.take() or attempt:
             break
-        building.wait()
+        if not building.wait():
+            break
     if seeds:
         # git has to vouch for the very version that was scanned: the
         # signature must be the same before it looked and after.
@@ -2204,13 +2320,13 @@ def _publish(index, shared, building):
         building = _RefreshLock(_shared_graph_dir())
         if not building.take():
             return
-    rows, recs, fresh = [], [], {}
+    rows, recs, copied = [], [], {}        # copied: row here -> row there
     logs = shared.logs if shared else []
     where = {id(log): i for i, log in enumerate(logs)}
     for i in mine:
         r = records[i]
         if i in index.committed:
-            fresh[len(rows)] = index.committed[i]
+            copied[i] = len(rows)
             r = r[:6] + (_NO_LOG,) + r[7:]
         else:
             r = r[:6] + ((where[id(index.logs[r[6]])] if r[6] != _NO_LOG
@@ -2226,8 +2342,13 @@ def _publish(index, shared, building):
                 rows.append((name, 0, size, 0))
                 recs.append(r)
     out = _Index()
-    out.logs, out.fresh = list(logs), fresh
+    out.logs = list(logs)
     out.assemble(rows, recs)
+    log = out.own_log(building.directory)
+    for pairs in index.in_parts(list(copied)):
+        log = out.keep(building.directory,
+                       {copied[i]: pair for i, pair in pairs.items()}, log)
+        building.beat()
     base = index if whole else shared
     if base:
         out.content, out.derived = base.content, base.derived
@@ -2253,8 +2374,7 @@ def _watch_artifacts(nodes, lint, repo):
         for p in node.get_list("artifacts"):
             if not isinstance(p, str):
                 continue
-            message = (f"{node.relpath}: artifact not found: {p} "
-                       "(want a working-tree path or a <rev>:<path> pin)")
+            message = _artifact_message(node, p)
             if message in reported:
                 missing.add(p)
                 explained.add(message)
@@ -2333,7 +2453,7 @@ def _read_changed(scan, old, repo, lock):
         index.logs += shared.logs if seeds else []
 
     from hashlib import blake2b
-    kept, records, parsed = [], [], {}
+    kept, records, parsed, held = [], [], {}, 0
     for row, record in zip(rows, found):
         if record is None:
             name, errs, one = row[0], [], {}
@@ -2354,9 +2474,10 @@ def _read_changed(scan, old, repo, lock):
                 meta = _dumps(node.meta).encode()
                 parsed[len(kept)] = node
                 index.fresh[len(kept)] = (meta, node.body.encode("utf-8"))
+                held += len(raw)
                 if sha:
-                    index.committed[len(kept)] = index.fresh[len(kept)]
-                if len(parsed) % 256 == 0 and (building or lock):
+                    index.committed.add(len(kept))
+                if len(parsed) % 64 == 0 and (building or lock):
                     (building or lock).beat()
             record = (0, 0, 0, 0, 0, 0, _NO_LOG,
                       blake2b(meta, digest_size=16).digest(),
@@ -2364,6 +2485,12 @@ def _read_changed(scan, old, repo, lock):
                       node.title if node else "", errs, sha)
         kept.append(row)
         records.append(record)
+        if held > SPILL_BYTES:
+            try:
+                index.spill(CACHE_DIR, records, parsed)
+                held = 0
+            except OSError:      # a full or read-only disk: hold on to it all
+                held = float("-inf")
     index.assemble(kept, records)
     if kept == rows:
         index.scan = scan
@@ -2394,8 +2521,7 @@ def _compile_cached(research_dir, repo, use_cache, started):
             if current == (old.file_id if old else None):
                 break
         else:                # someone is on it: their result is ours too
-            lock.wait()
-            if not lock.busy:
+            if not lock.wait():
                 break
 
     index, parsed, shared, building = (
@@ -2447,6 +2573,7 @@ def _compile_cached(research_dir, repo, use_cache, started):
                 _publish(index, shared, building)
         except Exception as e:       # costs speed, nothing else
             TELEMETRY_EXTRA["cache_error"] = repr(e)[:200]
+    index.abandon()
     for held in (building, lock):
         if held:
             held.release()
@@ -2569,7 +2696,9 @@ def _contained(text, words):
 # stamp that identifies its text. A segment is one immutable file of posting
 # lists over the documents it was built from; a document is answered from a
 # segment only while key and stamp both still match, and read directly
-# otherwise, so an edit costs one document and nothing can go stale. Files are
+# otherwise, so an edit costs one document and nothing can go stale. The stamp
+# of a committed node is its git blob, the same in every checkout, so a base
+# file goes to <shared>/graph/, and the first checkout builds it for all. Files are
 # replaced whole and never written in place: readers take no lock, and an
 # unreadable, foreign or missing file only means more direct reading.
 #
@@ -2579,7 +2708,7 @@ def _contained(text, words):
 #   claims   words and adjacent word pairs        duplicates, compose hints
 #
 # Each corpus has a base file and a small "-recent" one for what changed since.
-TEXT_FORMAT = 1
+TEXT_FORMAT = 2
 TEXT_SCAN = 256  # documents read directly before indexing them pays off
 # A file edited twice within one clock tick keeps its stamp, so text this fresh
 # is never stored; two seconds covers the coarsest file systems.
@@ -2606,6 +2735,10 @@ def _despite_damage(ask):
 
 def _text_version():
     return f"{TEXT_FORMAT} {__version__} {sys.byteorder}"
+
+
+def _text_path(name, directory=None):
+    return os.path.join(directory or CACHE_DIR, f"text-{name}.sqlite3")
 
 
 def _popcount(bits):
@@ -2679,10 +2812,10 @@ class _Segment:
             self.db.close()
 
     @classmethod
-    def open(cls, name):
-        if name in _TEXT_DAMAGED:
+    def open(cls, name, directory=None):
+        file = path = _text_path(name, directory)
+        if file in _TEXT_DAMAGED:
             return None
-        path = os.path.join(CACHE_DIR, f"text-{name}.sqlite3")
         for char, escape in (("%", "%25"), ("?", "%3f"), ("#", "%23")):
             path = path.replace(char, escape)
         db = None
@@ -2696,7 +2829,7 @@ class _Segment:
             stamps = meta["stamps"].decode("utf-8", "surrogatepass").split("\0")
             if len(keys) != len(stamps):
                 raise ValueError("damaged index")
-            segment = cls(keys, stamps, db, name)
+            segment = cls(keys, stamps, db, file)
             segment.pair_code = meta["pair_code"]
             return segment
         except _TEXT_ERRORS:
@@ -2704,9 +2837,9 @@ class _Segment:
                 db.close()
             return None
 
-    def write(self, name):
+    def write(self, name, directory=None):
         fd, tmp = tempfile.mkstemp(prefix=f"text-{name}-", suffix=".tmp",
-                                   dir=CACHE_DIR)
+                                   dir=directory or CACHE_DIR)
         db = None
         try:
             db = sqlite3.connect(tmp)
@@ -2727,8 +2860,8 @@ class _Segment:
             db.close()
             db = None
             os.fsync(fd)  # a crash must not leave a renamed but empty file
-            os.replace(tmp, os.path.join(CACHE_DIR, f"text-{name}.sqlite3"))
-            _TEXT_DAMAGED.discard(name)
+            os.replace(tmp, _text_path(name, directory))
+            _TEXT_DAMAGED.discard(_text_path(name, directory))
         finally:
             os.close(fd)
             if db is not None:
@@ -2837,19 +2970,26 @@ class _Segment:
         return int(live or b"0", 2), rest
 
 
-def _text_segments(name, keys, stamps, build, settled=None, otherwise="scan"):
+def _text_segments(name, keys, stamps, build, settled=None, otherwise="scan",
+                   portable=None):
     """Segments that between them know the current version of the corpus:
     ([(segment, bitmap of its live documents)], indices nobody knows).
 
     `build(indices)` indexes documents; `settled(i)` says a stamp can be
-    trusted later. One process builds while the others do as `otherwise` says:
-    "scan" the unknown documents, "build" a private index because that is
-    cheap, or "wait" for the builder because everything else is dearer.
+    trusted later, `portable(i)` that it means the same in every checkout. One
+    process builds while the others do as `otherwise` says: "scan" the unknown
+    documents, "build" a private index because that is cheap, or "wait" for
+    the builder because everything else is dearer.
     """
+    shared = _shared_graph_dir() if portable else None
+    places = [(name, None), (name + "-recent", None)]
+    if shared:
+        places.append((name, shared))
+
     def covered():
         parts, rest = [], range(len(keys))
-        for tier in (name, name + "-recent"):
-            segment = _Segment.open(tier) if rest else None
+        for tier, directory in places:
+            segment = _Segment.open(tier, directory) if rest else None
             if segment is not None:
                 live, rest = segment.align(keys, stamps, rest)
                 if live:
@@ -2859,60 +2999,97 @@ def _text_segments(name, keys, stamps, build, settled=None, otherwise="scan"):
     def outdated():
         return [i for i in rest if stamps[i] and (settled is None or settled(i))]
 
+    def base_files():
+        """What the full indexes know, and the documents they do not."""
+        base, known = [], range(len(keys))
+        for segment, _, tier in parts:
+            if tier == name:
+                live, known = segment.align(keys, stamps, known)
+                base.append((segment, live, tier))
+        return base, list(known)
+
+    def needs_base():
+        return not base or len(unknown) > len(keys) // 8 + TEXT_SCAN
+
     parts, rest = covered()
     fresh = outdated()
     if len(fresh) > TEXT_SCAN:
         lock = _text_lock(name, 60.0 if otherwise == "wait" else 0.0)
+        above = None
         try:
             if lock is not None:
                 parts, rest = covered()  # somebody may just have finished
                 fresh = outdated()
+            base, unknown = base_files()
+            if (shared and lock is not None and len(fresh) > TEXT_SCAN
+                    and needs_base()):
+                # another checkout may be at it: one build does for all
+                above = _text_lock(name, 60.0, shared)
+                parts, rest = covered()
+                fresh = outdated()
+                base, unknown = base_files()
             if len(fresh) > TEXT_SCAN and (lock is not None or otherwise != "scan"):
-                base = [part for part in parts if part[2] == name]
-                known = [i for part in base for i in
-                         part[0].align(keys, stamps, range(len(keys)))[1]]
-                tier = name
-                if base and len(known) <= len(keys) // 8 + TEXT_SCAN:
-                    tier, wanted = name + "-recent", set(known)
-                else:
-                    base, wanted = [], set(range(len(keys)))
+                tier, wanted, where = name + "-recent", set(unknown), None
+                if needs_base():
+                    base, tier, wanted = [], name, set(range(len(keys)))
                 skip = set(rest).difference(fresh)
                 chosen = [i for i in range(len(keys)) if i in wanted and i not in skip]
+                if above is not None and tier == name:
+                    # Not over a young one: checkouts of two distant branches
+                    # would keep replacing each other's.
+                    if (2 * sum(map(portable, chosen)) >= len(chosen)
+                            and not _young_text(name, shared)):
+                        where = shared
                 segment = build(chosen)
                 if lock is not None:
                     try:
-                        segment.write(tier)
+                        segment.write(tier, where)
                     except _TEXT_ERRORS:
                         pass  # a full or read-only disk: this run still has it
                 parts = base + [(segment, (1 << len(chosen)) - 1, tier)]
                 rest = sorted(skip)
         finally:
-            if lock is not None:
-                lock.close()
+            for held in (above, lock):
+                if held is not None:
+                    held.close()
     return [(segment, live) for segment, live, _ in parts], list(rest)
 
 
-def _text_lock(name, patience):
-    """The right to build one index, or None when it cannot be had in time."""
+def _young_text(name, directory):
     try:
-        os.makedirs(CACHE_DIR, exist_ok=True)
-        lock = open(os.path.join(CACHE_DIR, f"text-{name}.lock"), "a")
+        age = time.time() - os.path.getmtime(_text_path(name, directory))
+    except OSError:
+        return False
+    return age < 3600 and _Segment.open(name, directory) is not None
+
+
+def _text_lock(name, patience, directory=None):
+    """The right to build one index, or None when it cannot be had in time."""
+    directory = directory or CACHE_DIR
+    try:
+        os.makedirs(directory, exist_ok=True)
+        lock = open(os.path.join(directory, f"text-{name}.lock"), "a")
     except OSError:
         return None
-    give_up = time.monotonic() + patience
+    started, told = time.monotonic(), False
     while True:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             break
         except OSError:
-            if time.monotonic() >= give_up:
+            waited = time.monotonic() - started
+            if waited >= patience:
                 lock.close()
                 return None
+            if waited > 2 and not told:
+                told = True
+                _say(f"another process is indexing the text of this project; "
+                     f"waiting for its result (at most {patience:.0f} s)")
             time.sleep(0.05)
-    for fn in os.listdir(CACHE_DIR):  # left by a builder that was killed
+    for fn in os.listdir(directory):  # left by a builder that was killed
         if fn.startswith(f"text-{name}-") and fn.endswith(".tmp"):
             try:
-                os.unlink(os.path.join(CACHE_DIR, fn))
+                os.unlink(os.path.join(directory, fn))
             except OSError:
                 pass
     return lock
@@ -2922,8 +3099,9 @@ def _index_words(keys, stamps, texts):
     """A segment over (heading, body) texts: the documents with a word in the
     heading, and those with it anywhere. With body None only headings are
     indexed, along with how many words each has."""
+    from array import array
     segment = _Segment(keys, stamps)
-    heads, fulls, sizes = {}, {}, {}
+    heads, fulls, sizes = {}, {}, {}     # arrays: a list takes ten times as much
     for i, (heading, body) in enumerate(texts):
         head = _tokens(heading)
         for word in head:
@@ -2935,7 +3113,7 @@ def _index_words(keys, stamps, texts):
             if word in fulls:
                 fulls[word].append(i)
             else:
-                fulls[word] = [i]
+                fulls[word] = array("I", (i,))
     for word in fulls or heads:
         segment.rows[word] = (None,
                               segment.pack(heads[word]) if word in heads else None,
@@ -2957,8 +3135,8 @@ def _index_pairs(keys, stamps, texts):
         for word in set(words):
             if word not in ids:
                 ids[word] = len(ids)
-                holders.append([])
-                following.append([])
+                holders.append(array("I"))
+                following.append(array("Q"))
             holders[ids[word]].append(i)
         numbers = [ids[word] for word in words]
         for a, b in set(zip(numbers, numbers[1:])):
@@ -2972,30 +3150,50 @@ def _index_pairs(keys, stamps, texts):
             n, segment.pack(holders[n]),
             array(segment.pair_code, [e >> shift for e in entries]).tobytes()
             + array(segment.code, [e & mask for e in entries]).tobytes())
+        holders[n] = None
     return segment
 
 
 def _node_stamps(graph, nodes):
-    """The file version each node was read from; "" when it is not known, or
-    when the node does not come from the working tree."""
+    """What identifies the text of each node: its git blob where the compile
+    cache vouches for one, else the file version it was read from; "" when that
+    is not known, or when the node does not come from the working tree."""
     if not nodes or os.path.dirname(nodes[0].path) != RESEARCH_DIR:
         return [""] * len(nodes)
     if hasattr(nodes[0], "sig"):
-        return ["%d %d %d" % n.sig[1:] if n.sig else "" for n in nodes]
+        index = getattr(graph, "_index", None)
+        blobs = dict(zip(index.names, index.shas())) if index else {}
+        return [blobs.get(n.id + ".md")
+                or ("%d %d %d" % n.sig[1:] if n.sig else "") for n in nodes]
     # the manifest is only kept when it was the same before and after loading
     manifest = {e[0]: "%d %d %d" % tuple(e[1:])
                 for e in getattr(graph, "source_manifest", None) or ()}
     return [manifest.get(n.id + ".md", "") for n in nodes]
 
 
+def _is_blob_stamp(stamp):
+    return bool(stamp) and " " not in stamp
+
+
 def _text_settled(stamp):
-    return int(stamp.split(" ", 1)[0]) < _TEXT_SETTLED
+    return _is_blob_stamp(stamp) or int(stamp.split(" ", 1)[0]) < _TEXT_SETTLED
 
 
 def _load_bodies(nodes):
     prefetch = globals().get("prefetch_bodies")
     if prefetch is not None:
         prefetch(nodes)
+
+
+def _with_bodies(nodes):
+    """The nodes in turn, few of their bodies in memory at any time."""
+    for at in range(0, len(nodes), 512):
+        part = nodes[at:at + 512]
+        borrowed = [n for n in part if "body" not in n.__dict__]
+        _load_bodies(part)
+        yield from part
+        for n in borrowed:
+            n.__dict__.pop("body", None)
 
 
 class TitleIndex:
@@ -3024,7 +3222,8 @@ class TitleIndex:
                         [ids[i] for i in chosen], [stamps[i] for i in chosen],
                         ((stamps[i] + " " + ids[i], None) for i in chosen))
                 parts, rest = _text_segments("titles", ids, stamps, build,
-                                             otherwise="build")
+                                             otherwise="build",
+                                             portable=lambda i: True)
                 rest = [nodes[i] for i in rest]
             self._views[key] = (
                 parts, [(n, _tokens(n.title + " " + n.id)) for n in rest],
@@ -3157,12 +3356,13 @@ class _ClaimText:
         stamps = _node_stamps(graph, nodes)
 
         def build(chosen):
-            _load_bodies([nodes[i] for i in chosen])
             return _index_pairs(
                 [ids[i] for i in chosen], [stamps[i] for i in chosen],
-                (nodes[i].title + " " + nodes[i].body for i in chosen))
+                (n.title + " " + n.body
+                 for n in _with_bodies([nodes[i] for i in chosen])))
         parts, rest = _text_segments("claims", ids, stamps, build,
-                                     lambda i: _text_settled(stamps[i]), "wait")
+                                     lambda i: _text_settled(stamps[i]), "wait",
+                                     lambda i: _is_blob_stamp(stamps[i]))
         self.parts = [(segment, live,
                        frozenset(_ones(live ^ (1 << len(segment.keys)) - 1)))
                       for segment, live in parts]
@@ -8104,6 +8304,25 @@ def cmd_check(args):
         if only is None:
             git_warning = True
     dups = duplicate_findings(graph, only_ids=only) if graph_valid else []
+    # An error in a route's file does more than fail this check: the route
+    # stops counting, and claims far from the file change status. Say so here,
+    # or the first to notice is whoever reads a settled claim as open.
+    if graph.schema_invalid_routes:
+        def cost(claims):
+            return (", ".join(claims[:3]) + (", ..." if len(claims) > 3 else ""))
+        each, together = graph.switched_off(HINT_LIMIT)
+        for rid, claims in each:
+            errors.append(("warning", "switched-off", (
+                f"{graph.routes[rid].relpath}: the error in this file switches the "
+                "route off, it does not count as a proof")
+                + ("" if claims is None else
+                   "; no claim changes status by that" if not claims else
+                   f"; {len(claims)} claim(s) change status by that: {cost(claims)}")))
+        more = len(graph.schema_invalid_routes) - len(each)
+        if more:
+            errors.append(("warning", "switched-off", (
+                f"research/: errors switch off {more} more route(s); all of them "
+                f"together change the status of {len(together)} claim(s)")))
     policy_sev = "error" if args.changed else "warning"
     for cid, cand, score in dups:
         errors.append((policy_sev, "duplicate", f"possible duplicate claim: {cid} vs {cand} "
@@ -8431,12 +8650,13 @@ def _haystack(graph, with_notes, words):
         ids, stamps = [n.id for n in nodes], _node_stamps(graph, nodes)
 
         def build(chosen):
-            _load_bodies([nodes[i] for i in chosen])
             return _index_words(
                 [ids[i] for i in chosen], [stamps[i] for i in chosen],
-                ((nodes[i].title + " " + ids[i], nodes[i].body) for i in chosen))
+                ((n.title + " " + n.id, n.body)
+                 for n in _with_bodies([nodes[i] for i in chosen])))
         parts, rest = _text_segments("nodes", ids, stamps, build,
-                                     lambda i: _text_settled(stamps[i]))
+                                     lambda i: _text_settled(stamps[i]),
+                                     portable=lambda i: _is_blob_stamp(stamps[i]))
 
     def node(nid):
         n = graph.nodes[nid]
