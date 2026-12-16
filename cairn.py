@@ -975,6 +975,22 @@ _TEXT_ERRORS = (OSError, sqlite3.Error, ValueError, TypeError, IndexError,
                 KeyError, OverflowError, MemoryError)
 
 
+_TEXT_DAMAGED = set()  # index files this process found unreadable
+
+
+class _DamagedIndex(Exception):
+    """An index file opened well and failed in the middle of a question."""
+
+
+def _despite_damage(ask):
+    """`ask()`, once more without each index file that turns out damaged."""
+    while True:
+        try:
+            return ask()
+        except _DamagedIndex as e:
+            _TEXT_DAMAGED.add(e.args[0])
+
+
 def _text_version():
     return f"{TEXT_FORMAT} {__version__} {sys.byteorder}"
 
@@ -1037,15 +1053,22 @@ class _Segment:
     of the corpus, and as the bitmap from there on.
     """
 
-    def __init__(self, keys, stamps, rows=None, db=None):
-        self.keys, self.stamps, self.rows, self.db = keys, stamps, rows or {}, db
+    def __init__(self, keys, stamps, db=None, name=None):
+        self.keys, self.stamps, self.db, self.name = keys, stamps, db, name
+        self.rows = {}
         self.size = (len(keys) + 7) // 8
         self.code = "H" if len(keys) <= 1 << 16 else "I"
         self.pair_code = "H"  # width of the word ids in pair lists
         self._bits, self._holders, self._pairs = {}, {}, {}
 
+    def __del__(self):
+        if self.db is not None:
+            self.db.close()
+
     @classmethod
     def open(cls, name):
+        if name in _TEXT_DAMAGED:
+            return None
         path = os.path.join(CACHE_DIR, f"text-{name}.sqlite3")
         for char, escape in (("%", "%25"), ("?", "%3f"), ("#", "%23")):
             path = path.replace(char, escape)
@@ -1060,7 +1083,7 @@ class _Segment:
             stamps = meta["stamps"].decode("utf-8", "surrogatepass").split("\0")
             if len(keys) != len(stamps):
                 raise ValueError("damaged index")
-            segment = cls(keys, stamps, db=db)
+            segment = cls(keys, stamps, db, name)
             segment.pair_code = meta["pair_code"]
             return segment
         except _TEXT_ERRORS:
@@ -1092,6 +1115,7 @@ class _Segment:
             db = None
             os.fsync(fd)  # a crash must not leave a renamed but empty file
             os.replace(tmp, os.path.join(CACHE_DIR, f"text-{name}.sqlite3"))
+            _TEXT_DAMAGED.discard(name)
         finally:
             os.close(fd)
             if db is not None:
@@ -1115,8 +1139,12 @@ class _Segment:
         row = self.rows.get(word)
         if row is None:
             if self.db is not None:
-                row = self.db.execute("SELECT id, a, b FROM words WHERE word = ?",
-                                      (word,)).fetchone()
+                try:
+                    row = self.db.execute(
+                        "SELECT id, a, b FROM words WHERE word = ?",
+                        (word,)).fetchone()
+                except sqlite3.Error:
+                    raise _DamagedIndex(self.name) from None
             row = self.rows[word] = row or (None, None, None)
         return row
 
@@ -1390,6 +1418,10 @@ class TitleIndex:
                 {n.id: n for n in nodes} if parts else {})
         return self._views[key]
 
+    def forget_damaged(self):
+        self._views = {key: view for key, view in self._views.items() if not any(
+            segment.name in _TEXT_DAMAGED for segment, _ in view[0])}
+
 
 def similar_nodes(text, nodes, kinds=None, limit=5, threshold=0.5, exclude=(),
                   min_overlap=2):
@@ -1397,7 +1429,17 @@ def similar_nodes(text, nodes, kinds=None, limit=5, threshold=0.5, exclude=(),
     if not t:
         return []
     index = nodes if isinstance(nodes, TitleIndex) else TitleIndex(nodes)
-    parts, rest, by_id = index.view(kinds)
+
+    def ask():
+        if _TEXT_DAMAGED:
+            index.forget_damaged()
+        return _similar_nodes(t, index.view(kinds), limit, threshold, exclude,
+                              min_overlap)
+    return _despite_damage(ask)
+
+
+def _similar_nodes(t, view, limit, threshold, exclude, min_overlap):
+    parts, rest, by_id = view
     out = []
     for n, u in rest:
         if not u or n.id in exclude:
@@ -1550,6 +1592,10 @@ class _ClaimText:
 def nearest_established(graph, new_ids, limit=3, floor=0.12):
     """{id: [(cosine, established id), ...]}, best first, for claims `new_ids`:
     the established claims whose complete text is most like theirs."""
+    return _despite_damage(lambda: _nearest_established(graph, new_ids, limit, floor))
+
+
+def _nearest_established(graph, new_ids, limit, floor):
     import math
     out = {}
     text = _ClaimText(graph) if new_ids else None
@@ -1758,8 +1804,10 @@ def duplicate_findings(graph, only_ids=None, vecs=None):
     if not candidates:
         return []
     if vecs is None:
-        text = _ClaimText(graph)
-        vecs = {cid: text.vector(cid) for pair in candidates for cid in pair}
+        def ask():
+            text = _ClaimText(graph)
+            return {cid: text.vector(cid) for pair in candidates for cid in pair}
+        vecs = _despite_damage(ask)
     out = []
     for cid, oid in candidates:
         score = cosine(vecs.get(cid, {}), vecs.get(oid, {}))
@@ -2138,21 +2186,69 @@ def lock_attempts():
     return counts
 
 
-def notes_mentioning(nid, limit=5):
-    hits = []
-    if not os.path.isdir(NOTES_DIR):
-        return hits
+def _note_files():
+    """(path from the root, absolute path, stamp) of every searchable note, in
+    path order."""
+    out, root = [], os.path.relpath(NOTES_DIR, REPO)
     for base, _, files in os.walk(NOTES_DIR):
         for fn in files:
             if not fn.endswith((".md", ".txt")):
                 continue
-            p = os.path.join(base, fn)
+            path = os.path.join(base, fn)
             try:
-                if nid in open(p, encoding="utf-8", errors="ignore").read():
-                    hits.append(os.path.relpath(p, REPO))
+                st = os.stat(path)
             except OSError:
-                pass
-    return sorted(hits)[:limit]
+                continue
+            out.append((root + path[len(NOTES_DIR):], path,
+                        f"{st.st_mtime_ns} {st.st_size} {st.st_ino}"))
+    return sorted(out)
+
+
+def _note_text(path):
+    """The text of a note, "" when it cannot be read."""
+    try:
+        with open(path, "rb") as f:
+            return f.read().decode("utf-8", "ignore")
+    except OSError:
+        return ""
+
+
+def _note_segments(notes):
+    def build(chosen):
+        return _index_words(
+            [notes[i][0] for i in chosen], [notes[i][2] for i in chosen],
+            ((os.path.basename(notes[i][1]), _note_text(notes[i][1]))
+             for i in chosen))
+    return _text_segments("notes", [note[0] for note in notes],
+                          [note[2] for note in notes], build,
+                          lambda i: _settled(notes[i][2]))
+
+
+def notes_mentioning(nid, limit=5):
+    """Notes whose text contains `nid`, even inside a longer name."""
+    return _despite_damage(lambda: _notes_mentioning(nid, limit))
+
+
+def _notes_mentioning(nid, limit):
+    notes = _note_files()
+    parts, rest = _note_segments(notes) if len(notes) > TEXT_SCAN else (
+        [], range(len(notes)))
+    maybe = {notes[i][0] for i in rest}
+    # A part of the id with a hyphen on both sides is a whole word of any note
+    # that mentions it. The outer two may run on into a longer word, and parts
+    # too short or too common to be indexed say nothing.
+    inner = [word for word in nid.split("-")[1:-1] if word and word not in _DROPPED]
+    for segment, live in parts:
+        for word in inner:
+            live &= segment.bits(word, 2)
+        maybe.update(segment.keys[i] for i in _ones(live))
+    hits = []
+    for rel, path, _ in notes:
+        if len(hits) == limit:
+            break
+        if rel in maybe and nid in _note_text(path):
+            hits.append(rel)
+    return hits
 
 
 def unknown_node(graph, nid):
@@ -5361,33 +5457,50 @@ def cmd_context(args):
                        "node_status": n.status, "packet": packet}, packet)
 
 
-def _haystack(graph, with_notes):
-    """Everything searchable, tokenized once: (key, kind, status, title,
-    heading tokens, full tokens).
+def _haystack(graph, with_notes, words):
+    """Everything searchable, for questions made of `words`: indexed corpora as
+    (segment, live documents, describe), and a row (key, kind, status, title,
+    words in the heading, words anywhere) per document read directly.
 
-    A sweep asks several questions of the same corpus, so the corpus is built
-    one time per invocation rather than one time per question.
+    A sweep asks several questions of the same corpus, so the corpus is
+    consulted one time per invocation rather than one time per question. Title
+    and status always come from the compiled graph, never from the index.
     """
-    hay = []
-    for n in graph.nodes.values():
-        head = _tokens(n.title + " " + n.id.replace("-", " "))
-        hay.append((n.id, n.kind, n.status, n.title, head,
-                    head | _tokens(n.body)))
-    if with_notes and os.path.isdir(NOTES_DIR):
-        for base, _, files in os.walk(NOTES_DIR):
-            for fn in sorted(files):
-                if not fn.endswith((".md", ".txt")):
-                    continue
-                path = os.path.join(base, fn)
-                try:
-                    with open(path, encoding="utf-8", errors="ignore") as f:
-                        body = f.read()
-                except OSError:
-                    continue
-                head = _tokens(fn.replace("-", " ").replace("_", " "))
-                hay.append((os.path.relpath(path, REPO), "note", "-", fn,
-                            head, head | _tokens(body)))
-    return hay
+    corpora, rows = [], []
+    nodes = sorted(graph.nodes.values(), key=lambda n: n.id)
+    parts, rest = [], range(len(nodes))
+    if len(nodes) > TEXT_SCAN:
+        ids, stamps = [n.id for n in nodes], _node_stamps(graph, nodes)
+
+        def build(chosen):
+            _load_bodies([nodes[i] for i in chosen])
+            return _index_words(
+                [ids[i] for i in chosen], [stamps[i] for i in chosen],
+                ((nodes[i].title + " " + ids[i], nodes[i].body) for i in chosen))
+        parts, rest = _text_segments("nodes", ids, stamps, build,
+                                     lambda i: _settled(stamps[i]))
+
+    def node(nid):
+        n = graph.nodes[nid]
+        return n.kind, n.status, n.title
+    corpora += [(segment, live, node) for segment, live in parts]
+    rest = [nodes[i] for i in rest]
+    _load_bodies(rest)
+    for n in rest:
+        head = _tokens(n.title + " " + n.id) & words
+        rows.append((n.id, n.kind, n.status, n.title, head,
+                     head | _contained(n.body, words - head)))
+    if with_notes:
+        notes = _note_files()
+        parts, rest = _note_segments(notes)
+        corpora += [(segment, live, lambda key: ("note", "-", os.path.basename(key)))
+                    for segment, live in parts]
+        for i in rest:
+            key, path, _ = notes[i]
+            head = _tokens(os.path.basename(path)) & words
+            rows.append((key, "note", "-", os.path.basename(path), head,
+                         head | _contained(_note_text(path), words - head)))
+    return corpora, rows
 
 
 def _hit_rows(hits):
@@ -5407,16 +5520,40 @@ def _lexical_hits(query, hay, limit):
     q = _tokens(query)
     if not q:
         return []
+    corpora, rows = hay
     scored = []
-    for key, kind, status, title, head, full in hay:
+    for key, kind, status, title, head, full in rows:
         inhead, infull = len(q & head), len(q & full)
         if not infull:
             continue
         if len(q) > 1 and not inhead and infull < 2:
             continue
         scored.append(((inhead + infull) / (2 * len(q)), key, kind, status, title))
+    for segment, live, describe in corpora:
+        heads = [segment.bits(word, 1) & live for word in q]
+        fulls = [segment.bits(word, 2) & live for word in q]
+        once = twice = 0
+        for bits in fulls:
+            twice |= once & bits
+            once |= bits
+        matches = once if len(q) == 1 else twice
+        for bits in heads:
+            matches |= bits
+        planes, found = _counters(heads + fulls), []
+        for landed in range(2 * len(q), 0, -1):
+            if len(found) >= limit >= 0:
+                break
+            # numbered in key order, so the lowest bits win a tie
+            found += [(landed / (2 * len(q)), segment.keys[i]) for i in _ones(
+                _counted(planes, landed, matches), limit)]
+        scored += [(score, key, *describe(key)) for score, key in found]
     scored.sort(key=lambda x: (-x[0], x[1]))
     return scored[:limit]
+
+
+def _search(graph, queries, limit, with_notes):
+    hay = _haystack(graph, with_notes, _tokens(" ".join(queries)))
+    return [(query, _lexical_hits(query, hay, limit)) for query in queries]
 
 
 def cmd_search(args):
@@ -5430,18 +5567,19 @@ def cmd_search(args):
     # nothing. What `grep` cannot do, and the reason this command exists, is
     # the [kind/status] column: status is compiled, never stored.
     queries = list(dict.fromkeys(args.query))
-    hay = None if similar else _haystack(graph, args.notes)
     groups = []
-    for query in queries:
-        if similar:
+    if similar:
+        titles = TitleIndex(graph.nodes)
+        for query in queries:
             n = graph.nodes.get(query)
             text = (n.title + " " + n.body[:400]) if n else query
-            hits = [(score, m.id, m.kind, m.status, m.title) for score, m in
-                    similar_nodes(text, graph.nodes, limit=args.limit,
-                                  threshold=0.2, exclude={query}, min_overlap=1)]
-        else:
-            hits = _lexical_hits(query, hay, args.limit)
-        groups.append((query, hits))
+            groups.append((query, [
+                (score, m.id, m.kind, m.status, m.title) for score, m in
+                similar_nodes(text, titles, limit=args.limit,
+                              threshold=0.2, exclude={query}, min_overlap=1)]))
+    else:
+        groups = _despite_damage(
+            lambda: _search(graph, queries, args.limit, args.notes))
 
     empty = "(nothing similar)" if similar else "(no matches)"
     if len(groups) == 1:
