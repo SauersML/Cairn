@@ -2869,7 +2869,7 @@ def _node_stamps(graph, nodes):
     return [manifest.get(n.id + ".md", "") for n in nodes]
 
 
-def _settled(stamp):
+def _text_settled(stamp):
     return int(stamp.split(" ", 1)[0]) < _TEXT_SETTLED
 
 
@@ -3043,7 +3043,7 @@ class _ClaimText:
                 [ids[i] for i in chosen], [stamps[i] for i in chosen],
                 (nodes[i].title + " " + nodes[i].body for i in chosen))
         parts, rest = _text_segments("claims", ids, stamps, build,
-                                     lambda i: _settled(stamps[i]), "wait")
+                                     lambda i: _text_settled(stamps[i]), "wait")
         self.parts = [(segment, live,
                        frozenset(_ones(live ^ (1 << len(segment.keys)) - 1)))
                       for segment, live in parts]
@@ -3912,7 +3912,7 @@ def _note_segments(notes):
              for i in chosen))
     return _text_segments("notes", [note[0] for note in notes],
                           [note[2] for note in notes], build,
-                          lambda i: _settled(notes[i][2]))
+                          lambda i: _text_settled(notes[i][2]))
 
 
 def notes_mentioning(nid, limit=5):
@@ -8231,7 +8231,7 @@ def _haystack(graph, with_notes, words):
                 [ids[i] for i in chosen], [stamps[i] for i in chosen],
                 ((nodes[i].title + " " + ids[i], nodes[i].body) for i in chosen))
         parts, rest = _text_segments("nodes", ids, stamps, build,
-                                     lambda i: _settled(stamps[i]))
+                                     lambda i: _text_settled(stamps[i]))
 
     def node(nid):
         n = graph.nodes[nid]
